@@ -59,6 +59,7 @@ const OTHERS: &[&str] = &[
     "invalid_commands",
     "invalid_continuation_tail",
     "invalid_external_payload_datum",
+    "invalid_history_through",
     "invalid_page_size",
     "invalid_request",
     "invalid_target_build",

@@ -160,11 +160,9 @@ store_methods! {
         let cases = [
             ("terminal",vec![json!({"type":"complete_workflow","result":{"codec":"avro","blob":input}})],false,"completed",0_usize),
             ("activity",vec![json!({"type":"schedule_activity","activity_type":"waiting-status",
-                "arguments":{"codec":"avro","blob":input}})],false,"waiting",0),
-            // A completion needs at least one command. A side effect changes
-            // no run status itself, so only the final write can settle it.
+                "arguments":{"codec":"avro","blob":input}})],false,"waiting",1),
             ("side-effect",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],false,"waiting",1),
-            ("already-waiting",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],true,"waiting",0),
+            ("already-waiting",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],true,"waiting",1),
         ];
         for (name,commands,waiting,expected,updates) in cases {
             // A run that has only recorded something gets its next task at
@@ -193,8 +191,8 @@ store_methods! {
             let answer = answer.unwrap();
             assert_eq!(answer["recorded"],true);
             assert_eq!(answer["run_status"],expected);
-            assert_eq!(count.count("UPDATE workflow_runs SET status='waiting' WHERE id=$1 AND status IN ('pending','running')"),updates,
-                "only pending/running needs the final waiting write: {name}");
+            assert_eq!(count.count_prefix("UPDATE workflow_runs SET status='waiting',seen_through="),updates,
+                "a completion that leaves its run waiting writes what the workflow knew: {name}");
             if name == "activity" {
                 assert_eq!(count.count_prefix("SELECT a.sequence,a.activity_type,r.workflow_instance_id"), 0,
                     "the wait projection must reuse the stored activity's scheduling snapshot");

@@ -22,7 +22,7 @@ use super::{Result, RuntimeError};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-const RUN_DUE: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.status='pending' AND t.fire_at<=$2 AND r.status IN ('running','waiting') ORDER BY t.fire_at,t.id";
+const RUN_DUE: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.status='pending' AND t.fire_at<=$2 AND r.status IN ('pending','running','waiting') ORDER BY t.fire_at,t.id";
 /// Whether a run has a due timer that hasn't fired. The follow-up census
 /// holds the same predicate.
 pub(super) const OVERDUE_TIMERS_SQL: &str = "SELECT id FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending' AND fire_at<=$2 ORDER BY id LIMIT 1";

@@ -81,6 +81,13 @@ store_methods! {
         assert_eq!(DB::optional_instant(&row.unwrap(), "last_event_at").unwrap().map(super::cooperative::timestamp), Some(super::cooperative::timestamp(at)));
         assert_eq!(counts.count(RUN_ROW_SQL), reread);
 
+        // The write at the end of a completion is patched like the sticky one.
+        Self::leave_run_waiting(&mut tx, run_id, remembered).await.unwrap();
+        let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
+        let row = row.unwrap();
+        assert_eq!((status(&row), DB::number(&row, "seen_through").unwrap()), ("waiting".to_owned(), remembered));
+        assert_eq!(counts.count(RUN_ROW_SQL), reread);
+
         // A registration write drops registrations, not run rows.
         Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3")
             .bind(DB::document(&json!({"memory_bytes":2}))).bind(namespace).bind(worker).execute(&mut *tx).await.unwrap();
@@ -355,6 +362,8 @@ fn every_cached_table_write_is_observed() {
         if path != "runtime/run_snapshot.rs" {
             assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_WAITING_SQL)), "{path}: use Store::mark_run_waiting");
             assert!(!source.contains("RUN_WAITING_SQL"), "{path}: use Store::mark_run_waiting");
+            assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_LEFT_WAITING_SQL)), "{path}: use Store::leave_run_waiting");
+            assert!(!source.contains("RUN_LEFT_WAITING_SQL"), "{path}: use Store::leave_run_waiting");
             assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_STICKY_SQL)), "{path}: use Store::record_run_sticky");
             assert!(!source.contains("RUN_STICKY_SQL"), "{path}: use Store::record_run_sticky");
             assert!(!source.contains("RUN_HANDED_OUT_SQL"), "{path}: use Store::record_run_handed_out");

@@ -852,39 +852,6 @@ async fn a_cancelled_run_still_gives_its_handlers_their_signals() {
     }
 }
 
-// Until 3.78.0: 3.76.0 applied a signal at the end of a task, also behind a
-// cancellation that had been requested meanwhile. Such a run goes on after the
-// upgrade, wherever its worker delivers the cancellation: at that wait or at
-// the next call. The cleanup's next wait gets the next signal.
-#[tokio::test]
-async fn a_signal_that_3_76_0_applied_behind_the_request_leaves_no_run_behind() {
-    for delivered_at in [1, 2] {
-        let wait = json!([{"type": "open_signal_wait", "signal_name": "go"}]);
-        let lab = Lab::with(json!([]), wait.clone()).await;
-        lab.signal("go").await;
-        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let received = lab.history().await.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalReceived").unwrap()["payload"].clone();
-        concurrent_waits::append_event(&lab.database, &lab.run, "SignalApplied", json!({"signal_id": received["signal_id"], "signal_name": "go",
-            "signal_wait_id": received["signal_wait_id"], "workflow_command_id": received["workflow_command_id"], "sequence": 1})).await;
-        lab.database.execute("UPDATE workflow_signal_records SET status='applied',workflow_sequence=1,applied_at=received_at,closed_at=received_at").await;
-
-        let task = lab.claim("w").await;
-        let (status, answer) = lab.call(&task, "deliver-cancellation", json!({"request_id": body["cancellation_request"]["request_id"],
-            "sequence": delivered_at, "call_kind": if delivered_at == 1 { "signal" } else { "timer" }})).await;
-        assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{delivered_at}: {answer}");
-        lab.completes(&task, wait).await;
-        lab.signal("go").await;
-        let task = lab.claim("w").await;
-        let history = task["history_events"].as_array().unwrap();
-        let last = |kind: &str| history.iter().rfind(|event| event["event_type"] == kind).unwrap()["payload"].clone();
-        assert_eq!(last("SignalApplied")["signal_wait_id"], last("SignalWaitOpened")["signal_wait_id"], "{delivered_at}: {history:?}");
-        assert_eq!(last("SignalApplied")["signal_id"], last("SignalReceived")["signal_id"], "{delivered_at}: {history:?}");
-        assert_eq!(lab.completes(&task, json!([completes_run()])).await["run_status"], "cancelled");
-        lab.close().await;
-    }
-}
-
 // A shield can stand around a wait without a trace in history. The worker that
 // gets the request then says that the workflow waits on, and from there on the
 // wait takes its signals. A worker that had its task before the request proves
@@ -1080,6 +1047,432 @@ async fn a_retry_goes_on_however_its_own_task_ended() {
         let history = lab.history().await;
         let starts = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityStarted" && event["payload"]["sequence"] == 3).count();
         assert_eq!(starts, 2, "{end}: {history}");
+        lab.close().await;
+    }
+}
+
+/// A local activity waits for its next attempt. What happens meanwhile wakes
+/// the workflow at once, and the attempt still starts once, when it is due
+/// (server#2410).
+#[tokio::test]
+async fn a_pause_before_a_local_retry_holds_nothing_back() {
+    for wake in ["timer", "activity", "child", "group", "signal", "update", "cancel", "nothing"] {
+        for (later, during_attempt) in [(0, false), (1, false), (1, true)] {
+            if wake == "cancel" && during_attempt {
+                continue; // It ends the attempt, which gets no retry then.
+            }
+            let case = format!("{wake}, {}, during the {}", if later == 1 { "a later task" } else { "the first task" },
+                if during_attempt { "attempt" } else { "pause" });
+            let (lab, mut first) = Lab::first(json!(["set"])).await;
+            if later == 1 {
+                lab.completes(&first, activity()).await;
+                redrive::complete_activity(&lab.app, &lab.poll("w", "activity").await).await;
+                first = lab.claim("w").await;
+            }
+            let member = |index: i64| {
+                let entry = json!({"parallel_group_id": format!("parallel-activities:{}:2", 1 + later), "parallel_group_kind": "activity",
+                    "parallel_group_base_sequence": 1 + later, "parallel_group_size": 2, "parallel_group_index": index});
+                let mut command = activity()[0].clone();
+                command.as_object_mut().unwrap().extend(entry.as_object().unwrap().clone());
+                command["parallel_group_path"] = json!([entry]);
+                command
+            };
+            let (commands, size) = match wake {
+                "timer" => (json!([{"type": "start_timer", "delay_seconds": 1}]), 1),
+                "child" => (json!([{"type": "start_child_workflow", "workflow_type": "echo", "arguments": envelope(Payload::Array(vec![]))}]), 1),
+                "group" => (json!([member(0), member(1)]), 2),
+                _ => (activity(), 1),
+            };
+            let (status, body) = lab.call(&first, "local-activities/checkpoint",
+                json!({"checkpoint_id": "step", "start_sequence": 1 + later, "commands": commands})).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let step = match wake {
+                "timer" => Value::Null,
+                "child" => lab.claim("w").await,
+                _ => lab.poll("w", "activity").await,
+            };
+            let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [4]}}));
+            let asks = |task: &Value, attempt: &'static str| {
+                let (lab, task, shape) = (&lab, task.clone(), shape.clone());
+                async move { lab.call(&task, "local-activities/prepare", json!({"sequence": 1 + later + size, "worker_attempt_id": attempt, "descriptor": shape})).await }
+            };
+            let (status, attempt) = asks(&first, "first").await;
+            assert_eq!(status, StatusCode::OK, "{case}: {attempt}");
+            let happens = || async {
+                match wake {
+                    "timer" if during_attempt => tokio::time::sleep(std::time::Duration::from_millis(1500)).await,
+                    "timer" | "nothing" => {}
+                    "signal" => lab.signal("go").await,
+                    "update" => return lab.update("set").await,
+                    "cancel" => {
+                        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({})).await;
+                        assert!(status.is_success(), "{case}: {body}");
+                    }
+                    "child" => {
+                        lab.completes(&step, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+                    }
+                    _ => redrive::complete_activity(&lab.app, &step).await,
+                }
+                Value::Null
+            };
+            let mut update = Value::Null;
+            if during_attempt {
+                update = happens().await;
+            }
+            let (status, body) = lab.call(&first, &format!("local-activities/{}/outcome", attempt["activity_attempt_id"].as_str().unwrap()),
+                json!({"report": {"outcome": "failed", "message": "boom", "exception_type": "Flaky"}})).await;
+            assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{case}: {body}");
+            let paused = std::time::Instant::now();
+            let next = || async {
+                loop {
+                    let task = lab.poll("w", "workflow").await;
+                    if task.is_object() { return task }
+                    assert!(paused.elapsed().as_secs() < 15, "{case}: no task: {}", lab.history().await);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            if !during_attempt {
+                update = happens().await;
+            }
+            let mut task = next().await;
+            if wake != "nothing" {
+                assert!(paused.elapsed().as_secs() < 3, "{case}: only when the retry was due: {}", lab.history().await);
+            }
+            if wake == "cancel" {
+                lab.close().await;
+                continue;
+            }
+            if wake != "nothing" {
+                let (status, early) = asks(&task, "second").await;
+                assert_eq!((status, &early["reason"]), (StatusCode::CONFLICT, &json!("local_activity_retry_not_due")), "{case}: {early}");
+                if wake == "update" {
+                    lab.completes(&task, json!([answered(&update)])).await;
+                } else {
+                    assert_eq!(lab.waits(&task).await.0, StatusCode::OK, "{case}");
+                }
+                task = next().await;
+            }
+            assert!(paused.elapsed().as_secs() >= 3, "{case}: one early task is enough: {}", lab.history().await);
+            let (status, second) = asks(&task, "second").await;
+            assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{case}: {second}");
+            assert_eq!(lab.open_tasks().await, 1, "{case}");
+            lab.close().await;
+        }
+    }
+}
+
+/// A timer that runs out while the worker is busy with the run's first task
+/// fires then, as in every later one.
+#[tokio::test]
+async fn a_timer_fires_during_the_first_task() {
+    let (lab, first) = Lab::first(json!([])).await;
+    let (status, body) = lab.call(&first, "local-activities/checkpoint",
+        json!({"checkpoint_id": "step", "start_sequence": 1, "commands": [{"type": "start_timer", "delay_seconds": 1}]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, attempt) = lab.call(&first, "local-activities/prepare",
+        json!({"sequence": 2, "worker_attempt_id": "first", "descriptor": prepared_local_activities::descriptor(json!({}))})).await;
+    assert_eq!(status, StatusCode::OK, "{attempt}");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let (status, body) = lab.call(&first, &format!("local-activities/{}/outcome", attempt["activity_attempt_id"].as_str().unwrap()),
+        json!({"report": {"outcome": "completed", "result": envelope(Payload::Null)}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen(&lab.history().await), ["TimerFired", "ActivityCompleted"]);
+    lab.close().await;
+}
+
+/// Another Server whose clock is a minute ahead made the ready task. It's the
+/// run's next one all the same.
+#[tokio::test]
+async fn a_message_shares_the_task_of_a_faster_server() {
+    let lab = Lab::with(json!(["set"]), activity()).await;
+    lab.signal("go").await;
+    lab.database.execute(sqlx::AssertSqlSafe(made_a_minute_ahead())).await;
+    lab.update("set").await;
+    assert_eq!(lab.open_tasks().await, 1, "{}", lab.history().await);
+    lab.close().await;
+}
+
+/// A task that was made for a signal ends when another task applies the signal.
+/// Otherwise the activity's end would share it, and it would be gone when the
+/// worker waits again.
+#[tokio::test]
+async fn a_wake_up_counts_on_no_task_whose_message_is_applied() {
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    let (status, body) = lab.call(&first, "local-activities/checkpoint",
+        json!({"checkpoint_id": "step", "start_sequence": 1, "commands": activity()})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let step = lab.poll("w", "activity").await;
+    let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [1]}}));
+    let (status, attempt) = lab.call(&first, "local-activities/prepare",
+        json!({"sequence": 2, "worker_attempt_id": "first", "descriptor": shape})).await;
+    assert_eq!(status, StatusCode::OK, "{attempt}");
+    let (status, retry) = lab.call(&first, &format!("local-activities/{}/outcome", attempt["activity_attempt_id"].as_str().unwrap()),
+        json!({"report": {"outcome": "failed", "message": "boom", "exception_type": "Flaky"}})).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    lab.signal("go").await;
+    lab.database.execute(sqlx::AssertSqlSafe(made_a_minute_ahead())).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let task = lab.claim("w").await;
+    assert_eq!(task["task_id"], retry["created_task_ids"][0], "{task}");
+    assert_eq!(lab.open_tasks().await, 1, "the signal is applied");
+    redrive::complete_activity(&lab.app, &step).await;
+    assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+    assert!(seen(&lab.claim("w").await["history_events"]).contains(&"ActivityCompleted".to_owned()), "{}", lab.history().await);
+    lab.close().await;
+}
+
+/// Not the retry's task, which is made for later.
+fn made_a_minute_ahead() -> String {
+    let ahead = (chrono::Utc::now() + chrono::Duration::seconds(60)).format("%Y-%m-%d %H:%M:%S%.6f");
+    format!("UPDATE workflow_tasks SET available_at='{ahead}',ready_origin_at='{ahead}' WHERE status='ready' AND available_at<=created_at")
+}
+
+/// The last event that the worker got with its task.
+fn given(task: &Value) -> i64 {
+    task["history_events"].as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap()
+}
+
+/// `seen_through` of every message that the history shows as applied.
+fn seen_through(history: &Value) -> Vec<i64> {
+    history.as_array().unwrap().iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied")))
+        .map(|event| event["payload"]["seen_through"].as_i64().unwrap_or_else(|| panic!("no seen_through: {event}"))).collect()
+}
+
+/// An activity runs on, and the timer beside it is over.
+fn activity_and_timer() -> Value {
+    json!([activity()[0], {"type": "start_timer", "delay_seconds": 0}])
+}
+
+const WAITING: &str = "WorkflowTaskWaitingForHistory";
+
+// `await timer; approved = false; await activity`, and an update sets
+// `approved`. The task in the middle records nothing, so only its number says
+// that the workflow had gone on from the timer before the update came.
+#[tokio::test]
+async fn a_message_says_what_the_workflow_knew_when_it_last_waited() {
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    lab.completes(&first, activity_and_timer()).await;
+    let second = lab.claim("w").await;
+    assert_eq!(lab.waits(&second).await.0, StatusCode::OK);
+    let update = lab.update("set").await;
+    let third = lab.claim("w").await;
+    assert_eq!(seen_through(&third["history_events"]), [given(&second)], "{third}");
+    lab.completes(&third, json!([answered(&update)])).await;
+    // An answer alone leaves the run waiting, too.
+    lab.signal("go").await;
+    let fourth = lab.claim("w").await;
+    assert_eq!(seen_through(&fourth["history_events"]), [given(&second), given(&third)], "{fourth}");
+    lab.close().await;
+}
+
+// Each of these ends a try of the task, or records something in its middle,
+// while the workflow doesn't wait. What it knew before still counts.
+#[tokio::test]
+async fn a_task_that_didnt_leave_the_run_waiting_changes_no_number() {
+    for what in ["failed", "expired after a checkpoint", "held back"] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        lab.completes(&first, activity_and_timer()).await;
+        let second = lab.claim("w").await;
+        match what {
+            "failed" => {
+                let (status, body) = lab.call(&second, "fail", json!({"failure": {"message": "a bug"}})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            "held back" => {
+                lab.signal("go").await;
+                let held = lab.completes(&second, json!([completes_run()])).await;
+                assert_eq!(held["run_status"], "waiting", "{held}");
+            }
+            _ => {
+                let marker = json!({"type": "record_version_marker", "change_id": "c", "version": 1, "min_supported": 1, "max_supported": 1});
+                let (status, body) = lab.call(&second, "cancellation-scopes/checkpoint",
+                    json!({"checkpoint_id": "one", "start_sequence": 3, "commands": [marker]})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                lab.database.execute("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE status='leased'").await;
+            }
+        }
+        lab.update("set").await;
+        lab.database.execute("UPDATE workflow_tasks SET available_at='2000-01-01 00:00:00' WHERE status='ready' AND task_type='workflow'").await;
+        let third = lab.claim("w").await;
+        let applied = seen_through(&third["history_events"]);
+        assert!(!applied.is_empty() && applied.iter().all(|through| *through == given(&first)), "{what}: {applied:?} {third}");
+        lab.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_in_the_first_task_says_0() {
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    lab.signal("go").await;
+    lab.completes(&first, json!([completes_run()])).await;
+    assert_eq!(seen_through(&lab.claim("w").await["history_events"]), [0]);
+    lab.close().await;
+}
+
+// A worker that reads history again in the middle of its task knows more than
+// it was handed out with.
+#[tokio::test]
+async fn a_worker_says_how_far_it_read() {
+    for route in ["fail", "complete"] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        lab.completes(&first, activity_and_timer()).await;
+        let second = lab.claim("w").await;
+        redrive::complete_activity(&lab.app, &lab.poll("w", "activity").await).await;
+        let last = lab.history().await.as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
+        assert!(last > given(&second));
+        let end = async |through: i64| {
+            let mut body = if route == "fail" { json!({"failure": {"type": WAITING, "message": "waiting"}}) } else { json!({"commands": condition(None)}) };
+            body["history_through"] = json!(through);
+            lab.call(&second, route, body).await
+        };
+        for wrong in [given(&second) - 1, last + 1] {
+            let (status, body) = end(wrong).await;
+            assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_history_through")), "{route} {wrong}: {body}");
+        }
+        let (status, body) = end(last).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        lab.signal("go").await;
+        assert_eq!(seen_through(&lab.claim("w").await["history_events"]), [last], "{route}");
+        lab.close().await;
+    }
+}
+
+// The Server ends the task itself while the cancellation waits for the
+// activity to stop, and the retry of a local activity is a task of its own.
+#[tokio::test]
+async fn a_task_that_the_server_ends_counts() {
+    let lab = Lab::with(json!(["set"]), json!([{"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![])),
+        "cancellation_policy": "wait_cancellation_completed"}])).await;
+    let step = lab.poll("w", "activity").await;
+    assert!(step.is_object());
+    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"reason": "stop", "cleanup_timeout_seconds": 60})).await;
+    assert!(status.is_success(), "{body}");
+    let second = lab.claim("w").await;
+    let (status, body) = lab.call(&second, "deliver-cancellation", json!({"request_id": body["cancellation_request"]["request_id"],
+        "sequence": 1, "call_kind": "activity", "history_through": given(&second)})).await;
+    assert_eq!(body["reason"], "cancellation_waiting_for_activity", "{status} {body}");
+    let through: i64 = super::task_retry::rows(&lab.database, "SELECT seen_through FROM workflow_runs").await;
+    assert_eq!(through, given(&second));
+    lab.close().await;
+
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [0]}}));
+    let (_, prepared) = prepared_local_activities::prepare(&lab.app, &first, 1, "one", shape).await;
+    // Since then, the worker has read the two records of the activity's start.
+    let report = async |through: i64| prepared_local_activities::operate(&lab.app, &first, &prepared["activity_attempt_id"], "outcome",
+        json!({"report": {"outcome": "failed", "message": "no"}, "history_through": through})).await;
+    let (status, body) = report(given(&first) + 3).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_history_through")), "{body}");
+    let (_, retried) = report(given(&first) + 2).await;
+    assert_eq!(retried["event_type"], "ActivityRetryScheduled", "{retried} {prepared}");
+    lab.signal("go").await;
+    assert_eq!(seen_through(&lab.claim("w").await["history_events"]), [given(&first) + 2]);
+    lab.close().await;
+}
+
+// A workflow that waits for its signals by name declares none. Two came, and
+// one task takes only one of them.
+#[tokio::test]
+async fn a_signal_that_no_task_took_goes_to_the_next_run() {
+    for ends in [json!({"type": "continue_as_new"}), completes_run()] {
+        let lab = Lab::with(json!([]), json!([{"type": "open_signal_wait", "signal_name": "x"}])).await;
+        lab.signal("x").await;
+        lab.signal("x").await;
+        let task = lab.claim("w").await;
+        assert_eq!(seen(&task["history_events"]), ["signal x"], "{task}");
+        lab.completes(&task, json!([ends])).await;
+        let history = lab.history().await;
+        let rejected: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalRejected").collect();
+        if ends["type"] == "continue_as_new" {
+            assert!(rejected.is_empty(), "{history}");
+            let next = lab.claim("w").await;
+            assert_ne!(next["run_id"], lab.run["run_id"]);
+            lab.completes(&next, json!([{"type": "open_signal_wait", "signal_name": "x"}])).await;
+            assert_eq!(seen(&lab.claim("w").await["history_events"]), ["signal x"]);
+        } else {
+            assert_eq!(rejected.len(), 1, "{history}");
+            assert!(rejected[0].to_string().contains("run_closed_before_signal_applied"), "{history}");
+        }
+        lab.close().await;
+    }
+}
+
+// The time limit passes while the worker still has the task that opened the
+// wait. Its completion ends the wait itself, so the next task is there at once.
+// The same goes for a timer without a delay.
+#[tokio::test]
+async fn a_completion_ends_the_timers_that_are_due() {
+    for checkpoint in [false, true] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        let commands = if checkpoint {
+            let (status, body) = lab.call(&first, "cancellation-scopes/checkpoint",
+                json!({"checkpoint_id": "one", "start_sequence": 1, "commands": condition(Some(600))})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            lab.database.execute("UPDATE workflow_run_timers SET fire_at='2000-01-01 00:00:00'").await;
+            activity()
+        } else {
+            activity_and_timer()
+        };
+        let completed = lab.completes(&first, commands.clone()).await;
+        let history = lab.history().await;
+        assert_eq!(seen(&history), ["TimerFired"], "{checkpoint}: {completed} {history}");
+        let again = lab.completes(&first, commands).await;
+        assert_eq!(again["reason"], "already_completed", "{again}");
+        assert_eq!(lab.history().await, history, "{checkpoint}");
+        assert_eq!(seen(&lab.claim("w").await["history_events"]), ["TimerFired"], "{checkpoint}");
+        lab.close().await;
+    }
+}
+
+// The answer to each request that ends a task can get lost. The worker sends it
+// again, at once or after the next task, and neither the history nor what the
+// workflow knew changes.
+#[tokio::test]
+async fn a_repeated_end_of_a_task_changes_nothing() {
+    for end in ["complete", "fail", "deliver-cancellation", "outcome"] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        let state = async || (lab.history().await, super::task_retry::rows(&lab.database, "SELECT seen_through FROM workflow_runs").await);
+        let (task, body, attempt) = match end {
+            "complete" => (first, json!({"commands": condition(None)}), Value::Null),
+            "fail" => {
+                lab.completes(&first, activity_and_timer()).await;
+                (lab.claim("w").await, json!({"failure": {"type": WAITING, "message": "waiting"}}), Value::Null)
+            }
+            "deliver-cancellation" => {
+                let mut step = activity();
+                step[0]["cancellation_policy"] = json!("wait_cancellation_completed");
+                lab.completes(&first, step).await;
+                assert!(lab.poll("w", "activity").await.is_object());
+                let (_, asked) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"reason": "stop", "cleanup_timeout_seconds": 60})).await;
+                (lab.claim("w").await, json!({"request_id": asked["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "activity"}), Value::Null)
+            }
+            _ => {
+                let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [0]}}));
+                let (_, prepared) = prepared_local_activities::prepare(&lab.app, &first, 1, "one", shape).await;
+                (first, json!({"report": {"outcome": "failed", "message": "no"}}), prepared["activity_attempt_id"].clone())
+            }
+        };
+        let send = async || {
+            let (status, answer) = if attempt.is_null() { lab.call(&task, end, body.clone()).await } else {
+                prepared_local_activities::operate(&lab.app, &task, &attempt, end, body.clone()).await
+            };
+            assert!(!status.is_server_error(), "{end}: {status} {answer}");
+            (status, answer)
+        };
+        send().await;
+        let ended: (Value, i64) = state().await;
+        assert_eq!(ended.1, given(&task), "{end}: {}", ended.0);
+        send().await;
+        assert_eq!(state().await, ended, "{end}, sent again at once");
+        if end != "deliver-cancellation" {
+            lab.signal("go").await;
+            let next = lab.claim("w").await;
+            assert_eq!(lab.waits(&next).await.0, StatusCode::OK);
+            let later: (Value, i64) = state().await;
+            assert!(later.1 > ended.1, "{end}: {} {}", later.1, ended.1);
+            send().await;
+            assert_eq!(state().await, later, "{end}, sent again after the next task");
+        }
         lab.close().await;
     }
 }

@@ -544,6 +544,7 @@
   ["column", "workflow_runs.run_deadline_at", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_runs.run_number", {"type": "integer", "default": null, "identity": "", "not_null": true, "collation": null, "generated": ""}],
   ["column", "workflow_runs.run_timeout_seconds", {"type": "bigint", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
+  ["column", "workflow_runs.seen_through", {"type": "integer", "default": "0", "identity": "", "not_null": true, "collation": null, "generated": ""}],
   ["column", "workflow_runs.started_at", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_runs.status", {"type": "character varying(255)", "default": null, "identity": "", "not_null": true, "collation": "default", "generated": ""}],
   ["column", "workflow_runs.sticky_until", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],

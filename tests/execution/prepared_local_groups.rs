@@ -355,6 +355,75 @@ async fn a_retry_leaves_the_task_to_the_member_that_still_runs() {
     }
 }
 
+/// A cancelled run runs two local activities in its shield, and the Server
+/// holds an ordinary one back until the workflow has answered. One local
+/// activity gets a retry with a long pause, and the other one succeeds after
+/// it. However the worker then ends its task, the ordinary activity is free at
+/// once, not only after the pause. A child and a timer that the workflow started
+/// with it wake the workflow as soon as they end, too.
+#[tokio::test]
+async fn a_held_activity_doesnt_wait_for_a_local_retry() {
+    use steps_before_cancellation::{cancel, clean, completes, opens};
+    for answer in ["waits", "takes another step"] {
+        let database = TestDatabase::new().await;
+        let app = router(database.open().await.unwrap());
+        register(&app, "group-worker", json!(["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS])).await;
+        let token = strict_cleanup_activities::registers(&app, "first", false).await;
+        start(&app, "held-beside").await;
+        let task = claim(&app, "group-worker").await;
+        let shield = opens(&app, &task, 1, "root", true).await;
+        completes(&app, &task, json!([clean(), {"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))},
+            {"type":"start_timer","delay_seconds":2}])).await;
+        let child = claim(&app, "group-worker").await;
+        cancel(&app, &database, "held-beside").await;
+        let task = claim(&app, "group-worker").await;
+        let shape = |kind: &str, index: i64| {
+            let mut command = scoped(member(kind, 5, 2, index), Some(&shield));
+            command["retry_policy"] = json!({"max_attempts":2,"backoff_seconds":[60]});
+            command
+        };
+        let (status, body) = checkpoint_group(&app, &task, "group-1", 5, json!([shape("prepare_local_activity", 0), shape("prepare_local_activity", 1)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut running = Vec::new();
+        for index in 0..2 {
+            let (status, prepared) = prepare(&app, &task, index + 5, &format!("first-{index}"), shape("record_local_activity", index)).await;
+            assert_eq!(status, StatusCode::OK, "{prepared}");
+            running.push(prepared["activity_attempt_id"].clone());
+        }
+        for (attempt, report, ended) in [(&running[0], json!({"outcome":"failed","message":"boom","exception_type":"Flaky"}), "ActivityRetryScheduled"),
+            (&running[1], json!({"outcome":"completed","result":envelope(Payload::Long(7))}), "ActivityCompleted")]
+        {
+            let (status, body) = prepared_local_activities::operate(&app, &task, attempt, "outcome", json!({"report":report})).await;
+            assert_eq!((status, &body["event_type"], &body["claim_released"]), (StatusCode::OK, &json!(ended), &json!(false)), "{body}");
+        }
+        reserved_before_cancellation::takes_nothing(&app, "first", &token, "the workflow hasn't answered yet").await;
+        if answer == "waits" {
+            reserved_before_cancellation::waits(&app, &task).await;
+        } else {
+            completes(&app, &task, json!([scoped(json!({"type":"start_timer","delay_seconds":3600}), Some(&shield))])).await;
+            // The workflow can still take the cancellation at the new step, so
+            // the next task is there at once.
+            reserved_before_cancellation::waits(&app, &claim(&app, "group-worker").await).await;
+        }
+        let began = std::time::Instant::now();
+        let ordinary = reserved_before_cancellation::takes(&app, "first", &token).await;
+        assert_eq!(ordinary["activity_type"], "clean", "{answer}: {ordinary}");
+        assert!(began.elapsed().as_secs() < 2, "{answer}: it came after {:?}", began.elapsed());
+        completes(&app, &child, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        // Both can end before the worker asks, and share its task then.
+        let mut missing = vec!["ChildRunCompleted", "TimerFired"];
+        while !missing.is_empty() {
+            let task = claim(&app, "group-worker").await;
+            assert!(began.elapsed().as_secs() < 20, "{answer}: these didn't wake the workflow: {missing:?}");
+            if task.is_object() {
+                let seen = task["history_events"].as_array().unwrap();
+                missing.retain(|kind| !seen.iter().any(|event| event["event_type"] == *kind));
+                reserved_before_cancellation::waits(&app, &task).await;
+            }
+        }
+    }
+}
+
 /// Both members get a retry. The last one to end frees the worker.
 #[tokio::test]
 async fn the_last_retry_ends_the_task() {

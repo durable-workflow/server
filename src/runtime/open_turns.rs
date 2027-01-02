@@ -3,7 +3,9 @@
 //! Every workflow task shows the worker everything recorded before it was
 //! handed out. So a wake-up needs no task of its own while another workflow
 //! task is ready. One made for an update is the exception: it may wait for a
-//! worker that has the update's handler (Server #2063).
+//! worker that has the update's handler (Server #2063). A local activity's
+//! retry is another until it is due, or the wake-up would wait for the whole
+//! pause.
 use super::Result;
 use super::transaction::Transaction;
 use chrono::{DateTime, Utc};
@@ -12,6 +14,7 @@ use serde_json::{Value, json};
 /// Without `ORDER BY`: with it, SQLite walks every ready task of the database
 /// in order of `available_at` instead of reading the run's own few.
 const READY_TASKS: &str = "SELECT id,payload,available_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready'";
+const OPEN_TASKS: &str = "SELECT status,payload,available_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')";
 /// Counts what can still wake the run.
 const PENDING_WORK: &str = "SELECT \
     (SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased'))\
@@ -33,7 +36,8 @@ store_methods! {
     pub(super) async fn ready_turn(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {
         let mut first = None;
         for row in Self::query(READY_TASKS).bind(run_id).fetch_all(&mut **tx).await? {
-            if !super::updates::carries_update(&DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null)) {
+            let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
+            if !super::updates::carries_update(&payload) && !Self::paused_retry(&row, &payload)? {
                 let task = (DB::optional_instant(&row, "available_at")?, DB::string(&row, "id")?);
                 if first.as_ref().is_none_or(|first| task < *first) {
                     first = Some(task);
@@ -47,11 +51,21 @@ store_methods! {
     /// for an update waits for a worker with its handler, so it doesn't count
     /// until such a worker has it.
     pub(super) async fn turn_open(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
-        for row in Self::query("SELECT status,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
+        for row in Self::query(OPEN_TASKS).bind(run_id).fetch_all(&mut **tx).await? {
+            let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
             if DB::string(&row, "status")? == "leased"
-                || !super::updates::carries_update(&DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null)) {
+                || !super::updates::carries_update(&payload) && !Self::paused_retry(&row, &payload)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a workflow task is open that the run's next message can share.
+    pub(super) async fn message_turn_open(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        for row in Self::query(OPEN_TASKS).bind(run_id).fetch_all(&mut **tx).await? {
+            if DB::string(&row, "status")? == "leased"
+                || !Self::paused_retry(&row, &DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null))? {
                 return Ok(true);
             }
         }
