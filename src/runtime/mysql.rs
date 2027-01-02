@@ -302,11 +302,17 @@ fn changes() -> impl Iterator<Item = &'static str> {
     STEP.lines().filter_map(|line| line.strip_suffix(';'))
 }
 
+/// The tables that the step creates.
+fn created() -> impl Iterator<Item = &'static str> {
+    changes().filter_map(|change| change.strip_prefix("CREATE TABLE IF NOT EXISTS ")?.split(' ').next())
+}
+
 /// What the step adds or drops in a table, each as [`parts`] names it, and for a
 /// column the check of its JSON, which goes with it. MySQL lists that check as a
 /// constraint of the table, and MariaDB in the column's own line.
 fn changed_parts() -> Vec<(String, String)> {
-    changes().filter_map(|change| change.strip_prefix("ALTER TABLE ")?.split_once(' ')).flat_map(|(table, parts)| {
+    let created = created().map(|table| (format!("{table}: "), String::new()));
+    let altered = changes().filter_map(|change| change.strip_prefix("ALTER TABLE ")?.split_once(' ')).flat_map(|(table, parts)| {
         parts.split(',').filter_map(move |part| {
             if let Some(key) = part.strip_prefix("ADD KEY ") {
                 return Some((format!("{table}: KEY {} ", key.split(' ').next()?), String::new()));
@@ -314,7 +320,8 @@ fn changed_parts() -> Vec<(String, String)> {
             let column = part.strip_prefix("DROP COLUMN ").or_else(|| part.strip_prefix("ADD COLUMN ")?.split(' ').next())?;
             Some((format!("{table}: {column} "), format!(" CHECK (json_valid({column}))")))
         })
-    }).collect()
+    });
+    created.chain(altered).collect()
 }
 
 /// The index or column is gone, or the column is there already. So an
@@ -1735,6 +1742,9 @@ mod tests {
         let flavor = Flavor::detect(&mut connection).await.unwrap();
         let previous = flavor.previous();
         // Everything that the step drops, with simpler definitions, and nothing that it adds.
+        for table in created() {
+            connection.execute(AssertSqlSafe(format!("DROP TABLE {table}"))).await.unwrap();
+        }
         for change in changes() {
             let statements = match change.strip_prefix("DROP TABLE IF EXISTS ") {
                 Some(names) => names.split(',').map(|name| format!("CREATE TABLE {name} (id bigint PRIMARY KEY)")).collect(),
@@ -1766,6 +1776,14 @@ mod tests {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         (connection, flavor)
+    }
+
+    #[test]
+    fn every_line_of_the_step_is_a_whole_statement() {
+        for line in STEP.lines().filter(|line| !line.is_empty() && !line.starts_with("--")) {
+            let begins = ["ALTER TABLE ", "CREATE TABLE IF NOT EXISTS ", "DROP TABLE IF EXISTS "].iter().any(|begin| line.starts_with(begin));
+            assert!(begins && line.ends_with(';'), "the upgrade sends each line on its own, so a statement has to be one line: {line}");
+        }
     }
 
     fn upgrade_refused(result: Result<(&'static str, i64)>, expected: &str) {

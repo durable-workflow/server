@@ -505,7 +505,7 @@ CREATE TABLE IF NOT EXISTS `dw_worker_session_runs` (
   `workflow_run_id` varchar(26) NOT NULL,
   `session_id` varchar(255) NOT NULL,
   `namespace` varchar(128) NOT NULL,
-  `session_row` bigint NOT NULL,
+  `session_row` bigint(20) NOT NULL,
   PRIMARY KEY (`workflow_run_id`,`session_id`),
   KEY `dw_worker_session_runs_session` (`namespace`,`session_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
