@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+use std::collections::BTreeSet;
 
 pub(super) const TARGET_BUILD_PROTOCOL_VERSION: &str = "1.21";
 pub(super) const TARGET_BUILD_CAPABILITY: &str = "continue_as_new_target_build";
@@ -99,13 +100,24 @@ pub(super) fn validate_target_build(command: &Value, protocol: Option<&str>) -> 
     Ok(())
 }
 
+/// The signals that the worker had without the workflow taking them. Only the
+/// worker knows: nothing is recorded when a wait takes one that was there before.
+fn unread_signals(command: &Value) -> Result<BTreeSet<&str>> {
+    match command.get("unread_signals") {
+        None | Some(Value::Null) => Ok(BTreeSet::new()),
+        Some(signals) => signals.as_array().and_then(|signals| signals.iter().map(Value::as_str).collect())
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_unread_signals")),
+    }
+}
+
 pub(super) fn validate(
     command: &Value,
     protocol: Option<&str>,
     external: &PreparedCommands,
 ) -> Result<()> {
     validate_target_build(command, protocol)?;
-    reject_fields(command, &["type", "arguments", "workflow_type", "queue", "target_build"])?;
+    reject_fields(command, &["type", "arguments", "workflow_type", "queue", "target_build", "unread_signals"])?;
+    unread_signals(command)?;
     for field in ["workflow_type", "queue"] {
         if command.get(field).is_some_and(|value| !value.is_null()) {
             super::text(command, field)?;
@@ -586,7 +598,7 @@ where
         {
             Self::append(tx, &next, "ScheduleTriggered", DB::document_row(&origin, "payload")?, None, None).await?;
         }
-        Self::transfer_messages(tx, &old, &next, &workflow).await?;
+        Self::transfer_messages(tx, &old, &next, &workflow, unread_signals(command)?).await?;
         // `ChildSupervision::transferToContinuedRun`.
         Self::transfer_child_supervision(tx, self.namespace.as_ref(), &old, &next, started).await?;
         let task_id = DB::string(task, "id")?;
@@ -708,19 +720,28 @@ where
     }
 
     /// Received signals and accepted updates that no task has applied move to the
-    /// continued run in command order, and are recorded there again. The
-    /// messages of a stream move with the stream.
+    /// continued run in command order, and are recorded there again. So do the
+    /// `unread` signals: a task has applied them, but the workflow hasn't taken
+    /// them (Server #2429). The messages of a stream move with the stream.
     async fn transfer_messages(
         tx: &mut Transaction<'_, DB>,
         old: &str,
         next: &str,
         workflow: &str,
+        mut unread: BTreeSet<&str>,
     ) -> Result<()> {
         let mut messages = Vec::new();
         for row in Self::query("SELECT * FROM workflow_signal_records WHERE workflow_run_id=$1 AND target_scope='instance' AND status='received' AND closed_at IS NULL AND signal_name<>$2")
             .bind(old).bind(super::message_streams::INTERNAL_SIGNAL).fetch_all(&mut **tx).await?
         {
+            unread.remove(DB::string(&row, "id")?.as_str());
             messages.push((true, row));
+        }
+        // A wait that took a signal has left its sequence in it.
+        for signal in unread {
+            let row = Self::query("SELECT * FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2 AND target_scope='instance' AND status='applied' AND workflow_sequence IS NULL AND signal_name<>$3")
+                .bind(signal).bind(old).bind(super::message_streams::INTERNAL_SIGNAL).fetch_optional(&mut **tx).await?;
+            messages.push((true, row.ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_unread_signals"))?));
         }
         for row in Self::query("SELECT * FROM workflow_updates WHERE workflow_run_id=$1 AND target_scope='instance' AND status='accepted' AND workflow_sequence IS NULL")
             .bind(old).fetch_all(&mut **tx).await?
@@ -774,9 +795,9 @@ where
         }
         let signal_id = DB::string(signal, "id")?;
         let wait_id = format!("signal-command:{command_id}");
-        Self::query("UPDATE workflow_signal_records SET workflow_run_id=$1,resolved_workflow_run_id=$2,signal_wait_id=$3 WHERE id=$4")
+        Self::query("UPDATE workflow_signal_records SET workflow_run_id=$1,resolved_workflow_run_id=$2,signal_wait_id=$3,status='received',applied_at=NULL,closed_at=NULL WHERE id=$4")
             .bind(next).bind(next).bind(&wait_id).bind(&signal_id).execute(&mut **tx).await?;
-        Self::query("UPDATE workflow_commands SET workflow_run_id=$1,resolved_workflow_run_id=$2 WHERE id=$3")
+        Self::query("UPDATE workflow_commands SET workflow_run_id=$1,resolved_workflow_run_id=$2,applied_at=NULL WHERE id=$3")
             .bind(next).bind(next).bind(&command_id).execute(&mut **tx).await?;
         let mut payload = json!({"workflow_command_id":command_id,"signal_id":signal_id,
             "workflow_instance_id":workflow,"workflow_run_id":next,
@@ -835,5 +856,20 @@ where
             command_id.as_deref(),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_signals_are_a_list_of_ids() {
+        for (given, ids) in [(json!({}), vec![]), (json!({"unread_signals": null}), vec![]), (json!({"unread_signals": ["b", "a", "b"]}), vec!["a", "b"])] {
+            assert_eq!(unread_signals(&given).unwrap().into_iter().collect::<Vec<_>>(), ids, "{given}");
+        }
+        for wrong in [json!("a"), json!({}), json!([1]), json!(["a", null])] {
+            assert!(unread_signals(&json!({"unread_signals": wrong})).is_err(), "{wrong}");
+        }
     }
 }

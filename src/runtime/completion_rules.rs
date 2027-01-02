@@ -583,7 +583,7 @@ const READS: &[(&str, &[&str])] = &[
     (super::selection_cancellation::COMMAND, super::selection_cancellation::FIELDS),
     ("start_child_workflow", &["workflow_type", "workflow_id", "arguments", "payload_codec", "connection", "queue", "retry_policy",
         "execution_timeout_seconds", "run_timeout_seconds", "timeout_cleanup_seconds", "parent_close_policy", "cancellation_policy", "await"]),
-    ("continue_as_new", &["arguments", "payload_codec", "workflow_type", "queue", "target_build"]),
+    ("continue_as_new", &["arguments", "payload_codec", "workflow_type", "queue", "target_build", "unread_signals"]),
     ("complete_update", &["update_id", "result", "payload_codec"]),
     ("fail_update", &["update_id", "message", "exception_class", "exception_type", "non_retryable"]),
     // PHP's WorkflowStreamCommandProcessor took the directive out before
