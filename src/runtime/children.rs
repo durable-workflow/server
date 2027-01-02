@@ -798,22 +798,13 @@ where
         if attempts >= super::child_retries::max_attempts(&policy) {
             return Ok(false);
         }
-        let failure = Self::query("SELECT CASE WHEN non_retryable THEN 1 ELSE 0 END AS non_retryable_flag,exception_class FROM workflow_failures WHERE workflow_run_id=$1 ORDER BY created_at,id LIMIT 1")
-            .bind(&failed_run).fetch_optional(&mut **tx).await?;
-        let failure = match failure {
-            Some(row) => Some((
-                DB::number(&row, "non_retryable_flag")? != 0,
-                super::failure_commands::recorded_class(DB::optional_string(&row, "exception_class")?),
-            )),
-            None => None,
-        };
         let failed_event = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowFailed' ORDER BY sequence DESC LIMIT 1")
             .bind(&failed_run).fetch_optional(&mut **tx).await?;
         let failed_event = match failed_event {
             Some(row) => Some(DB::document_row(&row, "payload")?),
             None => None,
         };
-        if super::child_retries::non_retryable(&policy, failure, failed_event.as_ref()) {
+        if failed_event.is_some_and(|event| super::child_retries::non_retryable(&policy, &event)) {
             return Ok(false);
         }
         // The first run's effective policy, which includes any namespace limit

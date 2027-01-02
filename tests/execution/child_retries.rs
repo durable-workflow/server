@@ -110,6 +110,31 @@ async fn a_child_fails_its_parent_when_attempts_run_out_or_the_failure_is_not_re
     }
 }
 
+/// Only the failure that ended the child decides about its retry. An activity
+/// may have failed for good before, and the child handled that.
+#[tokio::test]
+async fn an_activity_failure_that_the_child_handled_doesnt_stop_its_retry() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    parent_with_child(&app, "handled", json!({"retry_policy":{"max_attempts":2,"non_retryable_error_types":["Declined"]}})).await;
+    let first = child_task(&app).await;
+    let (status, body) = finish_task(&app, &first, json!([{"type":"schedule_activity","activity_type":"charge","arguments":envelope(Payload::Array(vec![]))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    register(&app, "activities", json!([]), json!(["charge"])).await;
+    let activity = poll(&app, "activities", "activity").await;
+    let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
+        json!({"lease_owner":"activities","activity_attempt_id":activity["activity_attempt_id"],
+            "failure":{"message":"declined","type":"Declined","class":"Declined","non_retryable":true}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = finish_task(&app, &child_task(&app).await, fail(false)).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("failed")), "{body}");
+    let second = child_task(&app).await;
+    assert_ne!(second["run_id"], first["run_id"]);
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn a_backoff_delays_the_retried_run() {
     let database = TestDatabase::new().await;

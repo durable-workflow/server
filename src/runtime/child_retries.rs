@@ -74,29 +74,12 @@ pub(super) fn backoff_seconds(policy: &Value, completed: i64) -> i64 {
     backoff[index.min(backoff.len() - 1)]
 }
 
-/// `isNonRetryableFailure`: the run's first failure is marked
-/// non-retryable, or the policy names the type or class of the terminal
-/// `WorkflowFailed` event or the failure's class.
-pub(super) fn non_retryable(policy: &Value, failure: Option<(bool, Option<String>)>, failed_event: Option<&Value>) -> bool {
-    if failure.as_ref().is_some_and(|(flag, _)| *flag) {
-        return true;
-    }
+/// Whether the failure that ended the run, its `WorkflowFailed` event, rules out
+/// a retry: it's marked so, or the policy names its type or class.
+pub(super) fn non_retryable(policy: &Value, event: &Value) -> bool {
     let types = error_types(&policy["non_retryable_error_types"]);
-    if types.is_empty() {
-        return false;
-    }
-    let mut candidates = Vec::new();
-    if let Some(event) = failed_event {
-        for key in ["exception_type", "exception_class"] {
-            if let Some(value) = event[key].as_str() {
-                candidates.push(value.to_owned());
-            }
-        }
-    }
-    if let Some((_, Some(class))) = failure {
-        candidates.push(class);
-    }
-    candidates.iter().any(|candidate| types.iter().any(|name| name == candidate.trim()))
+    event["non_retryable"] == true
+        || ["exception_type", "exception_class"].iter().filter_map(|key| event[key].as_str()).any(|name| types.iter().any(|known| known == name.trim()))
 }
 
 /// The policy's delays in seconds.
@@ -165,11 +148,10 @@ mod tests {
     #[test]
     fn a_failure_is_non_retryable_by_flag_or_named_type() {
         let policy = json!({"non_retryable_error_types": ["Fatal"]});
-        assert!(non_retryable(&json!({}), Some((true, None)), None));
-        assert!(!non_retryable(&json!({}), Some((false, Some("Fatal".into()))), None));
-        assert!(non_retryable(&policy, None, Some(&json!({"exception_type": "Fatal"}))));
-        assert!(non_retryable(&policy, None, Some(&json!({"exception_class": "Fatal"}))));
-        assert!(non_retryable(&policy, Some((false, Some("Fatal".into()))), None));
-        assert!(!non_retryable(&policy, Some((false, Some("Boom".into()))), Some(&json!({"exception_type": "Boom"}))));
+        assert!(non_retryable(&json!({}), &json!({"non_retryable": true})));
+        assert!(!non_retryable(&json!({}), &json!({"non_retryable": false, "exception_class": "Fatal"})));
+        assert!(non_retryable(&policy, &json!({"exception_type": "Fatal"})));
+        assert!(non_retryable(&policy, &json!({"exception_class": "Fatal"})));
+        assert!(!non_retryable(&policy, &json!({"exception_type": "Boom"})));
     }
 }
