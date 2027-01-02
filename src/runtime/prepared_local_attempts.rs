@@ -1255,6 +1255,7 @@ store_methods! {
         // worker ended the retry's task with something else, such as an update's
         // answer. The run's current claim takes the retry over unless another
         // one holds its task.
+        let mut handed_out = true;
         let adopted = match retry["retry_task_id"].as_str().filter(|retry_task| *retry_task != task_id) {
             None => None,
             Some(retry_task) => {
@@ -1264,7 +1265,9 @@ store_methods! {
                 if DB::string(&open, "workflow_run_id")? != run_id || DB::string(&open, "task_type")? != "workflow" {
                     return mismatch();
                 }
-                match DB::string(&open, "status")?.as_str() {
+                let status = DB::string(&open, "status")?;
+                handed_out = status != "ready";
+                match status.as_str() {
                     "leased" if DB::optional_instant(&open, "lease_expires_at")?.is_some_and(|expires| expires > at) => return mismatch(),
                     "ready" | "leased" => Some(retry_task.to_owned()),
                     _ => None,
@@ -1298,7 +1301,9 @@ store_methods! {
             refusal["event_type"] = json!(event_type);
             return Ok(Err(refusal));
         }
-        if instant(&retry["retry_available_at"]).is_none_or(|available| at < available) {
+        // The Server that handed the retry's task out has found it due. By
+        // another clock it may not be, but no other task would come for it.
+        if !handed_out && instant(&retry["retry_available_at"]).is_none_or(|available| at < available) {
             return Ok(Err(refused_preparation("local_activity_retry_not_due")));
         }
         if let Some(retry_task) = adopted {
