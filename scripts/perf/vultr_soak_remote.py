@@ -385,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
     backends = [VALID_BACKENDS[b] for b in raw_backends]
 
     locked = load_locked_images()
+    # First, because the Server's build takes longer than everything else before the soak.
+    databases = [locked[name] for backend, name in (("pgsql", "postgres"), ("mysql", "mysql")) if backend in backends]
+    subprocess.run(["bash", str(ROOT / "scripts" / "ci" / "pull-images.sh"), *databases], check=True, stdout=sys.stderr)
     safe_prefix = validated_prefix(args.prefix)
     raw_image = args.server_image.strip()
     if args.build_source or not raw_image:
