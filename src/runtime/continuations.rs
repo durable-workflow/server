@@ -548,6 +548,8 @@ where
         Self::query("INSERT INTO workflow_links(id,link_type,sequence,parent_workflow_instance_id,parent_workflow_run_id,child_workflow_instance_id,child_workflow_run_id,is_primary_parent,parent_close_policy,created_at,updated_at) VALUES ($1,'continue_as_new',$2,$3,$4,$5,$6,TRUE,'abandon',$7,$8)")
             .bind(&link).bind(sequence).bind(&workflow).bind(&old).bind(&workflow).bind(&next)
             .bind(DB::bind_time(started)).bind(DB::bind_time(started)).execute(&mut **tx).await?;
+        // The worker sessions that it used stay for the next run.
+        Self::query("UPDATE dw_worker_session_runs SET workflow_run_id=$1 WHERE workflow_run_id=$2").bind(&next).bind(&old).execute(&mut **tx).await?;
         let parent = Self::continue_child_links(tx, &old, &next, number, &class, &kind, started).await?;
         let mut successor_started = json!({"workflow_class":class,"workflow_type":kind,
             "workflow_instance_id":workflow,"workflow_run_id":next});

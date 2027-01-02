@@ -235,8 +235,8 @@ pub async fn upgrade_mysql(options: MySqlConnectOptions) -> Result<Value> {
     Ok(report(backend, from))
 }
 
-/// Statements that give a database back what `step` drops, with simpler
-/// definitions. For SQLite and PostgreSQL.
+/// Statements that take from a database what `step` adds, and give it back what
+/// it drops, with simpler definitions. For SQLite and PostgreSQL.
 #[cfg(test)]
 pub(super) fn undone(step: &str) -> String {
     let mut undone = String::new();
@@ -244,6 +244,8 @@ pub(super) fn undone(step: &str) -> String {
         let statement = statement.trim_end_matches(';');
         if let Some(table) = statement.strip_prefix("DROP TABLE ") {
             undone += &format!("CREATE TABLE {table} (id text);");
+        } else if let Some(table) = statement.strip_prefix("CREATE TABLE ") {
+            undone += &format!("DROP TABLE {};", table.split(' ').next().unwrap());
         } else if let Some(index) = statement.strip_prefix("DROP INDEX ") {
             let (schema, name) = index.split_at(index.find('.').map_or(0, |dot| dot + 1));
             undone += &format!("CREATE INDEX {name} ON {schema}workflow_runs (created_at);");

@@ -157,6 +157,7 @@ const NATIVE_CLEANUP: &[&str] = &[
     "DELETE FROM dw_poll_receipts WHERE namespace=$1",
     "DELETE FROM dw_worker_registration_incarnations WHERE namespace=$1",
     "DELETE FROM dw_worker_session_holders WHERE namespace=$1",
+    "DELETE FROM dw_worker_session_runs WHERE namespace=$1",
     "DELETE FROM dw_stream_reclaims WHERE namespace=$1",
     "DELETE FROM dw_service_call_deadlines WHERE namespace=$1",
     "DELETE FROM dw_run_command_contracts WHERE namespace=$1",

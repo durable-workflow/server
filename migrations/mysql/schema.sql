@@ -519,6 +519,15 @@ CREATE TABLE IF NOT EXISTS `dw_worker_session_holders` (
   PRIMARY KEY (`namespace`,`session_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `dw_worker_session_runs` (
+  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `session_id` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `namespace` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `session_row` bigint NOT NULL,
+  PRIMARY KEY (`workflow_run_id`,`session_id`),
+  KEY `dw_worker_session_runs_session` (`namespace`,`session_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `dw_workflow_turns` (
   `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
   `turn_sequence` bigint NOT NULL,

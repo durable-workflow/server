@@ -807,7 +807,7 @@ where
             }
             if let (Some(session), Some(execution)) = (eligible.session.as_ref(), eligible.activity.as_ref())
                 && !self.session_activity_offerable(tx, &worker, session, &eligible.activity_queue,
-                    DB::optional_string(execution, "connection")?.as_deref(), &task_id).await?
+                    DB::optional_string(execution, "connection")?.as_deref(), &task_id, &run_id).await?
             {
                 continue;
             }

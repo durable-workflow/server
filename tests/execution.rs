@@ -584,6 +584,9 @@ mod abandoned_activities;
 #[path = "execution/route_coverage.rs"]
 mod route_coverage;
 
+#[path = "execution/worker_session_ends.rs"]
+mod worker_session_ends;
+
 #[path = "execution/worker_sessions.rs"]
 mod worker_sessions;
 

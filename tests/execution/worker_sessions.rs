@@ -113,7 +113,7 @@ async fn session_worker(app: &Router, worker: &str, capabilities: Value) {
     assert_eq!(status, StatusCode::CREATED, "{answer}");
 }
 
-fn bound(session: Value) -> Value {
+pub(super) fn bound(session: Value) -> Value {
     json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![])),"worker_session":session})
 }
 
@@ -491,11 +491,11 @@ async fn only_an_opted_in_worker_claims_a_session_activity_and_holds_the_session
         (StatusCode::OK, json!("active"), json!("opted")), "{shown}");
 }
 
-async fn close(app: &Router, worker: &str, session: &str, reason: Value) -> (StatusCode, Value) {
+pub(super) async fn close(app: &Router, worker: &str, session: &str, reason: Value) -> (StatusCode, Value) {
     request(app, "DELETE", &format!("/api/worker/sessions/{session}"), json!({"worker_id":worker,"reason":reason})).await
 }
 
-async fn session_state(app: &Router, session: &str) -> (Value, Value, Value) {
+pub(super) async fn session_state(app: &Router, session: &str) -> (Value, Value, Value) {
     let (status, shown) = request(app, "GET", &format!("/api/worker-sessions/{session}"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     let session = &shown["session"];
@@ -552,8 +552,8 @@ async fn a_worker_that_stops_leaves_its_sessions_to_the_next_one() {
 }
 
 // Only a stopping worker leaves a session open. One that was closed for any
-// other reason stays closed when its worker stops, and so does one that no
-// other worker may take over; an expired one doesn't come back.
+// other reason stays closed when its worker stops. Under the ID of one that
+// has expired, or that no other worker may take over, a new one can start.
 #[tokio::test]
 async fn a_session_that_was_closed_on_purpose_stays_closed_when_its_worker_stops() {
     let database = TestDatabase::new().await;
@@ -575,13 +575,15 @@ async fn a_session_that_was_closed_on_purpose_stays_closed_when_its_worker_stops
     let (status, created) = create(&app, json!({"worker_id":"holder","session_id":"mine","allow_reacquire_after_failure":false})).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let (status, closed) = close(&app, "holder", "mine", json!("worker_shutdown")).await;
-    assert_eq!((status, &closed["session"]["status"]), (StatusCode::OK, &json!("closed")), "{closed}");
+    assert_eq!((status, &closed["session"]["status"]), (StatusCode::OK, &json!("orphaned")), "{closed}");
+    let (status, anew) = reacquire("mine").await;
+    assert_eq!((status, &anew["outcome"]), (StatusCode::CREATED, &json!("created")), "{anew}");
 
     let (status, created) = create(&app, json!({"worker_id":"holder","session_id":"short","ttl_seconds":1})).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let (status, closed) = close(&app, "holder", "short", json!("worker_shutdown")).await;
     assert_eq!((status, &closed["session"]["failure_reason"]), (StatusCode::OK, &json!("ttl_expired")), "{closed}");
-    let (status, refused) = reacquire("short").await;
-    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("session_reacquire_disallowed")), "{refused}");
+    let (status, anew) = reacquire("short").await;
+    assert_eq!((status, &anew["outcome"]), (StatusCode::CREATED, &json!("created")), "{anew}");
 }

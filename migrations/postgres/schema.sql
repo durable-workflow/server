@@ -251,6 +251,13 @@ CREATE TABLE public.dw_worker_session_holders (
     updated_at timestamp(6) without time zone NOT NULL
 );
 
+CREATE TABLE public.dw_worker_session_runs (
+    workflow_run_id character varying(26) NOT NULL,
+    session_id text NOT NULL,
+    namespace text NOT NULL,
+    session_row bigint NOT NULL
+);
+
 CREATE TABLE public.dw_workflow_turn_inputs (
     workflow_run_id character varying(26) NOT NULL,
     history_sequence integer NOT NULL,
@@ -1298,6 +1305,9 @@ ALTER TABLE ONLY public.dw_worker_registration_incarnations
 ALTER TABLE ONLY public.dw_worker_session_holders
     ADD CONSTRAINT dw_worker_session_holders_pkey PRIMARY KEY (namespace, session_id);
 
+ALTER TABLE ONLY public.dw_worker_session_runs
+    ADD CONSTRAINT dw_worker_session_runs_pkey PRIMARY KEY (workflow_run_id, session_id);
+
 ALTER TABLE ONLY public.dw_workflow_turn_inputs
     ADD CONSTRAINT dw_workflow_turn_inputs_apply_order UNIQUE (workflow_run_id, turn_sequence, application_ordinal);
 
@@ -1518,6 +1528,8 @@ CREATE INDEX activity_attempts_workflow_task_id_index ON public.activity_attempt
 CREATE INDEX activity_exec_prom_metrics_series_idx ON public.activity_executions USING btree (workflow_run_id, queue, activity_type);
 
 CREATE INDEX child_calls_parent_seq ON public.workflow_child_calls USING btree (parent_workflow_run_id, sequence);
+
+CREATE INDEX dw_worker_session_runs_session ON public.dw_worker_session_runs USING btree (namespace, session_id);
 
 CREATE INDEX runtime_credentials_revoked_at_index ON public.runtime_credentials USING btree (revoked_at);
 

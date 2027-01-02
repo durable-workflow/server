@@ -1563,6 +1563,7 @@ where
         intents.execute(&mut *tx).await?;
         // A run's child supervisions go with it (`WorkflowRunRetentionCleanup`).
         Self::query(retention::CHILD_SUPERVISIONS_PRUNED).bind(run_id).execute(&mut *tx).await?;
+        self.prune_sessions(&mut tx, run_id).await?;
         for (key, sql, binds) in retention::PRUNED {
             let mut query = Self::query(sql);
             for _ in 0..*binds {

@@ -4,4 +4,16 @@
 -- the clock of the Server that writes it says.
 ALTER TABLE workflow_runs ADD COLUMN last_event_at datetime;
 
+-- Which runs have used a worker session. `session_row` is the session's own
+-- row, because its ID can be used again by a later one.
+CREATE TABLE dw_worker_session_runs (
+    workflow_run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    session_row INTEGER NOT NULL,
+    PRIMARY KEY (workflow_run_id, session_id)
+);
+
+CREATE INDEX dw_worker_session_runs_session ON dw_worker_session_runs (namespace, session_id);
+
 UPDATE dw_server_schema SET version=38 WHERE engine='rust-development';

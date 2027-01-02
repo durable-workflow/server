@@ -33,10 +33,10 @@ fn position(history: &Value, kind: &str) -> usize {
 }
 
 /// A cancelled run and the activities it left behind.
-struct Cancelled {
+pub(super) struct Cancelled {
     started: Value,
     /// The abandoned `stop-activity` claim, when it was leased before the close.
-    abandoned: Value,
+    pub(super) abandoned: Value,
     /// The `try_cancel` `plain-activity` claim, when scheduled and leased.
     ordinary: Value,
 }
@@ -46,7 +46,7 @@ struct Cancelled {
 /// `plain-activity`. With `lease`, both are claimed first. The run's
 /// cancellation is then requested, delivered at the abandoned activity and
 /// finished by the workflow, the canonical cooperative close.
-async fn abandon_then_cancel(app: &Router, workflow: &str, options: Value, ordinary: bool, lease: bool) -> Cancelled {
+pub(super) async fn abandon_then_cancel(app: &Router, workflow: &str, options: Value, ordinary: bool, lease: bool) -> Cancelled {
     let started = start(app, workflow).await;
     let task = cooperative_poll(app, "workflow").await;
     let mut abandoned = json!({"type":"schedule_activity","activity_type":"stop-activity","arguments":envelope(Payload::Array(vec![])),

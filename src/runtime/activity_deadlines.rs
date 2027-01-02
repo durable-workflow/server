@@ -189,6 +189,8 @@ const LEASE_PASS: &str = "activity_leases";
 /// had read it. The same task can be handed out and lost again at once, so the
 /// pass doesn't leave it out for a while.
 const LEASE_NOT_DUE: &str = "activity_lease_not_due";
+/// What ends an activity whose worker session has ended.
+const SESSION: &str = "worker_session";
 /// The same for a deadline, whose activity may have its next attempt by now.
 const NO_DEADLINE: &str = "no_deadline_expired";
 
@@ -614,10 +616,24 @@ where
         Ok(None)
     }
 
+    /// Fails an activity that no worker can run any more: it needs a worker
+    /// session that has ended and can't be taken over. `lost` names it. The
+    /// workflow can catch the failure.
+    pub(super) async fn fail_without_session(
+        tx: &mut Transaction<'_, DB>,
+        run: &DB::Row,
+        activity: &DB::Row,
+        lost: &Value,
+    ) -> Result<()> {
+        Self::time_out_activity(tx, run, activity, SESSION, Some(lost)).await?;
+        Ok(())
+    }
+
     /// Fails the expired attempt, then schedules a retry or records the
     /// timeout. A lost lease (`lease` carries its metadata) closes the
     /// attempt as expired and settles as a lost
-    /// worker instead. Returns whether it retried.
+    /// worker instead, and so does an activity whose worker session has ended,
+    /// but for good. Returns whether it retried.
     async fn time_out_activity(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
@@ -632,7 +648,8 @@ where
         let count = DB::number(activity, "attempt_count")?.max(1);
         let max = super::activity_attempts::max_attempts(&policy);
         let current = DB::optional_string(activity, "current_attempt_id")?;
-        let non_retryable = lease.is_some()
+        let without_session = kind == SESSION;
+        let non_retryable = without_session || lease.is_some()
             && policy["non_retryable_error_types"]
                 .as_array()
                 .is_some_and(|types| types.contains(&json!(failure_commands::ACTIVITY_LEASE_EXPIRED)));
@@ -684,6 +701,8 @@ where
                 .bind(error).bind(task_id).execute(&mut **tx).await?;
         }
         let message = match lease {
+            Some(lost) if without_session => format!("Activity {} can't run any more: its worker session {} has ended, and no other worker may take it over ({}).",
+                DB::string(activity, "activity_type")?, lost["worker_session_id"].as_str().unwrap_or_default(), lost["worker_session_reason"].as_str().unwrap_or_default()),
             Some(lease) => lost_worker_message(&DB::string(activity, "activity_type")?, lease, count, &policy),
             None => timeout_message::<DB>(activity, kind)?,
         };
@@ -756,7 +775,9 @@ where
             let failure_id = id();
             // A lost lease is an internal activity failure; a deadline is a
             // timeout.
-            let (failure_type, category, propagation, event) = if lease.is_some() {
+            let (failure_type, category, propagation, event) = if without_session {
+                (failure_commands::WORKER_SESSION_ENDED, "internal", "activity", "ActivityFailed")
+            } else if lease.is_some() {
                 (failure_commands::ACTIVITY_LEASE_EXPIRED, "internal", "activity", "ActivityFailed")
             } else {
                 (failure_commands::ACTIVITY_TIMED_OUT, "timeout", "timeout", "ActivityTimedOut")

@@ -9,6 +9,9 @@
 /// The worker of an activity was lost: its lease expired or it deregistered.
 /// `failure_reason` says which.
 pub(super) const ACTIVITY_LEASE_EXPIRED: &str = "activity_lease_expired";
+/// The activity needed a worker session that has ended and that no other worker
+/// may go on with. `worker_session_reason` says what ended it.
+pub(super) const WORKER_SESSION_ENDED: &str = "worker_session_ended";
 pub(super) const ACTIVITY_TIMED_OUT: &str = "activity_timed_out";
 pub(super) const WORKFLOW_TIMED_OUT: &str = "workflow_timed_out";
 pub(super) const WORKFLOW_CANCELLED: &str = "workflow_cancelled";

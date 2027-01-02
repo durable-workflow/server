@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "history_event_payloads",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 29,
+  "x-durable-workflow-catalog-version": 30,
   "x-durable-workflow-evolution-rule": "parallel_primitive_only",
   "x-durable-workflow-object-families": [
     {
@@ -1534,6 +1534,14 @@
             "type": "string",
             "description": "Written only by the Server: the worker's lease ran out, or the worker deregistered.",
             "enum": ["lease_expired", "worker_deregistered"]
+          },
+          "worker_session_id": {
+            "type": "string",
+            "description": "Written only by the Server, with the exception_type worker_session_ended: the activity needed this worker session, which has ended, and no other worker may go on with it. No attempt could ever run."
+          },
+          "worker_session_reason": {
+            "type": "string",
+            "description": "What ended the session: closed, or the session's failure_reason. It's ended if the session's row is gone or belongs to a later session with the same ID."
           },
           "exception_type": {
             "type": ["string", "null"]
