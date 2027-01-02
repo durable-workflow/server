@@ -73,11 +73,17 @@ The workflow sees a message as soon as both are true:
 2. The workflow goes on because of something behind `seen_through`. That's the end
    of a step that came from outside, another message, or the start of the run.
 
-So a message that came before the run's first task is there from the workflow's
-first line on, for a handler as well as for code that reads its messages. For
-example, a run is signalled before a worker picks it up, and its workflow records
-a side effect and then starts a timer: the signal is there before the side effect.
-A handler that the code registers runs as soon as it's registered.
+So code that reads its messages has one that came before the run's first task from
+the workflow's first line on. A handler gets it as soon as the handler can reach
+the workflow's state:
+
+- a handler that the code registers: when it's registered
+- a handler that is declared outside the code: at the workflow's first step, before
+  that step, and at the latest before the run ends
+
+For example, a run is signalled before a worker picks it up, and its workflow
+records a side effect and then starts a timer: the handler has run before the side
+effect.
 
 At a wait that is still open, the workflow sees all messages that are left.
 Handlers run in the order of the messages, before the workflow goes on.
