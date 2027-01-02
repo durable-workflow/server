@@ -17,7 +17,13 @@ impl MySqlConnection {
 
         let handshake = match &options.socket {
             Some(path) => crate::net::connect_uds(path, do_handshake).await?,
-            None => crate::net::connect_tcp(&options.host, options.port, do_handshake).await?,
+            None => {
+                // A command that goes out in several segments must not wait for the
+                // server's delayed acknowledgement.
+                let socket = tokio::net::TcpStream::connect((&*options.host, options.port)).await?;
+                socket.set_nodelay(true)?;
+                do_handshake.with_socket(socket).await
+            }
         };
 
         let stream = handshake?;
