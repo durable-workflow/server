@@ -71,13 +71,16 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     let (status, mismatch) = request(&app, "POST", "/api/worker/sessions/s1/heartbeat", json!({"worker_id":"other"})).await;
     assert_eq!((status, mismatch["reason"].clone()), (StatusCode::CONFLICT, json!("session_owner_mismatch")));
 
-    // Close, close again, and a closed ID stays unusable.
+    // Close, and close again. No workflow has used the session, so a new one
+    // can have its ID.
     let (status, closed) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
     assert_eq!((status, closed["outcome"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
     let (status, again) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
     assert_eq!((status, again["outcome"].clone(), again["session"]["closed_at"].clone()), (StatusCode::OK, json!("already_closed"), closed["session"]["closed_at"].clone()));
-    let (status, refused) = create(&app, json!({"worker_id":"holder","session_id":"s1"})).await;
-    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("session_closed")));
+    let (status, anew) = create(&app, json!({"worker_id":"holder","session_id":"s1"})).await;
+    assert_eq!((status, anew["outcome"].clone(), anew["session"]["closed_at"].clone()), (StatusCode::CREATED, json!("created"), Value::Null), "{anew}");
+    let (status, closed) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
+    assert_eq!((status, closed["outcome"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
 
     // A deregistered holder leaves its session orphaned on read.
     let (status, _) = request(&app, "DELETE", "/api/workers/other", Value::Null).await;
@@ -552,8 +555,9 @@ async fn a_worker_that_stops_leaves_its_sessions_to_the_next_one() {
 }
 
 // Only a stopping worker leaves a session open. One that was closed for any
-// other reason stays closed when its worker stops. Under the ID of one that
-// has expired, or that no other worker may take over, a new one can start.
+// other reason stays closed when its worker stops. Nobody takes it over, but a
+// new one can start under its ID, and under that of one that has expired, or
+// that no other worker may take over.
 #[tokio::test]
 async fn a_session_that_was_closed_on_purpose_stays_closed_when_its_worker_stops() {
     let database = TestDatabase::new().await;
@@ -568,8 +572,8 @@ async fn a_session_that_was_closed_on_purpose_stays_closed_when_its_worker_stops
         assert_eq!((status, &closed["session"]["status"]), (StatusCode::OK, &json!("closed")), "{closed}");
         let (status, again) = close(&app, "holder", session, json!("worker_shutdown")).await;
         assert_eq!((status, &again["outcome"]), (StatusCode::OK, &json!("already_closed")), "{again}");
-        let (status, refused) = reacquire(session).await;
-        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("session_closed")), "{refused}");
+        let (status, anew) = reacquire(session).await;
+        assert_eq!((status, &anew["outcome"]), (StatusCode::CREATED, &json!("created")), "{anew}");
     }
 
     let (status, created) = create(&app, json!({"worker_id":"holder","session_id":"mine","allow_reacquire_after_failure":false})).await;

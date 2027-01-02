@@ -10,7 +10,7 @@ import DurableWorkflow.Lease.Extended
   (`cooperativelyCancelled`, `closedDirect`, `cleanupTimedOut`), it never
   returns to an open or in-flight cancellation stage.
 * `closed_session_never_reopens`: once a worker session has status `.closed`,
-  no transition makes it active again.
+  only creating a new one under its ID changes it.
 * `session_heartbeat_requires_owner`: only the current registered owner of an
   unexpired active session can renew its heartbeat.
 * `extended_task_completion_fenced`: completing any task (`workflow`,
@@ -140,7 +140,8 @@ private theorem step_sessions_unchanged (s : State) (op : Op)
     repeat (first | rfl | split)
 
 theorem closed_session_never_reopens {s : State} {sid : SessionId}
-    (hclosed : s.sessions.lookup sid = some .closed) (op : Op) :
+    (hclosed : s.sessions.lookup sid = some .closed) (op : Op)
+    (hnew : ∀ w lease ttl, op ≠ .createSession w sid lease ttl) :
     (step s op).1.sessions.lookup sid = some .closed := by
   cases op with
   | registerWorker | offerTask | admitOffer | releaseOffer | completeTask
@@ -158,10 +159,7 @@ theorem closed_session_never_reopens {s : State} {sid : SessionId}
   | createSession w sid' lease ttl =>
     by_cases heq : sid' = sid
     · subst heq
-      simp only [step]
-      cases s.workers w with
-      | none => exact hclosed
-      | some _ => simp [hclosed, expireSessionAt]
+      exact absurd rfl (hnew w lease ttl)
     · simp only [step]
       repeat (first | exact hclosed | exact (lookup_setSession_ne s.sessions sid' sid _ heq).trans hclosed | split)
   | heartbeatSession w sid' lease =>

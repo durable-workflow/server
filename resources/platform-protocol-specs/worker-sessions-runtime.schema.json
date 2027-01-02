@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "worker_sessions_runtime",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 30,
+  "x-durable-workflow-catalog-version": 31,
   "x-durable-workflow-evolution-rule": "additive_minor_breaking_major",
   "x-durable-workflow-object-families": [
     {
@@ -268,7 +268,7 @@
         "reason": {
           "type": ["string", "null"],
           "maxLength": 255,
-          "description": "Why the session is closed. A worker that stops sends worker_shutdown: the session then becomes orphaned, and another worker can take it over at once if allow_reacquire_after_failure is true. With any other reason, or none, the session is closed for good."
+          "description": "Why the session is closed. A worker that stops sends worker_shutdown: the session then becomes orphaned, and another worker can take it over at once if allow_reacquire_after_failure is true. With any other reason, or none, the session is closed for good, and a new one can have its ID once every workflow that used it and every activity in it has ended."
         },
         "registration_token": { "$ref": "#/$defs/workerRegistrationToken" }
       }
@@ -302,7 +302,6 @@
             "session_owned_by_another_worker",
             "session_activity_limit_exceeded",
             "session_closed",
-            "session_reacquire_disallowed",
             "stale_worker_registration"
           ]
         },

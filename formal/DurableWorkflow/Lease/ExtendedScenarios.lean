@@ -5,7 +5,7 @@ import DurableWorkflow.Lease.Extended
 
 Covers cooperative cancellation handshake + cleanup deadline sweep, worker
 session lifecycle (create, reuse, owner fencing, limit, expiry, reacquire,
-permanent close, deregistration orphaning), and delivery offers. Replayed over
+close, deregistration orphaning), and delivery offers. Replayed over
 HTTP in `tests/execution/formal_lease_extended.rs`.
 -/
 

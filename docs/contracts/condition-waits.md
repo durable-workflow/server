@@ -41,6 +41,12 @@ the race if the wait stands in one. The workflow goes on in the same task, and
 its next steps follow in the same completion. The Server creates no other task
 for the end of a condition.
 
+**The worker names the wait as soon as its condition is true,** before it starts a
+local activity or goes on waiting for one. It also evaluates the open conditions
+again when a local activity ends. A local activity can outlast the time limit, and
+the Server records the limit when it passes, also while the worker has the task.
+The condition would then count as timed out, although it was true in time.
+
 A worker whose conditions are all false, and which has nothing else to record,
 reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
 Server then closes the task, and the run waits. If the run's cancellation was
