@@ -608,6 +608,31 @@ fn recorded_commands(writes: &[Vec<u8>]) -> Vec<(u8, bool)> {
     commands
 }
 
+/// A large value leaves in several segments. Without `TCP_NODELAY`, the last one
+/// waits for the server's delayed acknowledgement, about 40 ms per statement.
+#[tokio::test]
+#[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
+async fn qualification_a_large_value_is_written_at_once() {
+    let options = MySqlConnectOptions::from_str(&std::env::var("DW_TEST_MYSQL_URL").unwrap()).unwrap();
+    let mut connection = MySqlConnection::connect_with(&options).await.unwrap();
+    let mut slow = Vec::new();
+    for length in [20_000, 40_000, 75_000, 200_000] {
+        let value = "x".repeat(length);
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            let read: i64 = sqlx::query_scalar("SELECT LENGTH(?)").bind(&value).fetch_one(&mut connection).await.unwrap();
+            times.push(start.elapsed());
+            assert_eq!(read, length as i64);
+        }
+        times.sort();
+        if times[7] > Duration::from_millis(25) {
+            slow.push((length, times[7]));
+        }
+    }
+    assert!(slow.is_empty(), "a large value waited for an acknowledgement: {slow:?}");
+}
+
 /// A statement close has no reply. Sent on its own, it leaves
 /// unacknowledged data in flight, and Nagle's algorithm then holds the next
 /// command until the server's delayed acknowledgement, about 40 ms per close.
