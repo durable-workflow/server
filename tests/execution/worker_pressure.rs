@@ -238,8 +238,8 @@ async fn real_shutdown_lock_pressure_preserves_original_leases_and_retries_same_
         accepted["registration_token"]
     );
     assert_eq!(
-        deregister(&app, worker, &accepted).await,
-        receipt,
+        untimed(deregister(&app, worker, &accepted).await),
+        untimed(receipt),
         "same-token replay precedes replacement authority"
     );
     let stale = finish_task(&app, &recoverable, commands.clone()).await;

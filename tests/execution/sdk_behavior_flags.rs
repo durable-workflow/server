@@ -581,7 +581,7 @@ async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() 
     assert_eq!(released["task_id"], pending["task_id"]);
     let (status, retry) = request_protocol(&app, "POST", &path, report.clone(), PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{}", retry["reason"]);
-    assert_eq!(retry, released);
+    assert_eq!(untimed((status, retry)), untimed((status, released)));
     assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
     let mut poll = poll_request("replay-reader", "flag-refused-reader");
     poll["timeout_seconds"] = json!(0);

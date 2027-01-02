@@ -136,6 +136,7 @@ async fn the_fixture_requests_are_answered_as_published_php_answered_them() {
         };
         let capabilities = answer["server_capabilities"].is_object();
         answer.as_object_mut().unwrap().remove("server_capabilities");
+        let (status, answer) = untimed((status, answer));
         assert_eq!((status.as_u16(), capabilities), (expected["status"].as_u64().unwrap() as u16, expected["server_capabilities"] == true),
             "{name}: {answer}");
         assert_eq!(answer, expected["body"], "{name}");

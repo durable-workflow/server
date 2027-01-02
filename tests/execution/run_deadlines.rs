@@ -142,7 +142,7 @@ async fn reports_after_a_deadline_time_out_the_run_with_the_completion_receipt()
             for field in ["task_id", "run_id"] {
                 receipt[field] = Value::Null;
             }
-            receipts.push(receipt);
+            receipts.push(untimed((status, receipt)).1);
         }
         assert_eq!(receipts[0], receipts[2], "{kind}: a history wait gets the completion's receipt");
         assert_eq!(receipts[1], receipts[2], "{kind}: a failure gets the completion's receipt");

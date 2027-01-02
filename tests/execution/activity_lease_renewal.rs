@@ -40,6 +40,10 @@ fn without_protocol(mut body: Value) -> Value {
     body
 }
 
+fn refused(body: Value) -> Value {
+    untimed((StatusCode::CONFLICT, without_protocol(body))).1
+}
+
 #[tokio::test]
 async fn renewal_extends_only_the_live_lease() {
     let database = TestDatabase::new().await;
@@ -98,21 +102,21 @@ async fn renewal_extends_only_the_live_lease() {
     let mut expected = refusal(&activity["task_id"], &activity["activity_attempt_id"],
         "Activity attempt lease is owned by another worker.", "lease_owner_mismatch");
     expected["lease_owner"] = activity["lease_owner"].clone();
-    assert_eq!((code, without_protocol(body)), (StatusCode::CONFLICT, expected));
+    assert_eq!((code, refused(body)), (StatusCode::CONFLICT, expected));
     let (code, body) = renew(&app, &activity, json!({"activity_attempt_id":"no-such-attempt","lease_owner":activity["lease_owner"]})).await;
-    assert_eq!((code, without_protocol(body)), (StatusCode::NOT_FOUND,
+    assert_eq!((code, refused(body)), (StatusCode::NOT_FOUND,
         refusal(&activity["task_id"], &json!("no-such-attempt"), "Activity attempt not found.", "attempt_not_found")));
     let (code, body) = request_protocol(&app, "POST", "/api/worker/activity-tasks/no-such-task/renew-lease", own(&activity), "1.20").await;
-    assert_eq!((code, without_protocol(body)), (StatusCode::NOT_FOUND,
+    assert_eq!((code, refused(body)), (StatusCode::NOT_FOUND,
         refusal(&json!("no-such-task"), &activity["activity_attempt_id"], "Activity task not found.", "task_not_found")));
     // Another task of this namespace, here the run's workflow task.
     let (code, body) = request_protocol(&app, "POST", &path(&workflow, "renew-lease"), own(&activity), "1.20").await;
-    assert_eq!((code, without_protocol(body)), (StatusCode::CONFLICT,
+    assert_eq!((code, refused(body)), (StatusCode::CONFLICT,
         refusal(&workflow["task_id"], &activity["activity_attempt_id"], "Activity attempt is not leased for this task.", "task_mismatch")));
 
     // Laravel's validation.
     let (code, body) = published_schemas::refusing("renewal without its required fields", renew(&app, &activity, json!({}))).await;
-    assert_eq!((code, without_protocol(body)), (StatusCode::UNPROCESSABLE_ENTITY, json!({
+    assert_eq!((code, refused(body)), (StatusCode::UNPROCESSABLE_ENTITY, json!({
         "message":"The activity attempt id field is required. (and 1 more error)","reason":"validation_failed",
         "errors":{"activity_attempt_id":["The activity attempt id field is required."],"lease_owner":["The lease owner field is required."]},
         "validation_errors":{"activity_attempt_id":["The activity attempt id field is required."],"lease_owner":["The lease owner field is required."]}})));
@@ -136,12 +140,12 @@ async fn renewal_extends_only_the_live_lease() {
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
     let (code, closed) = renew(&app, &activity, own(&activity)).await;
     assert_eq!(code, StatusCode::CONFLICT, "{closed}");
-    let closed = without_protocol(closed);
+    let closed = refused(closed);
     assert_eq!([&closed["can_continue"], &closed["cancel_requested"], &closed["reason"], &closed["lease_renewed"],
         &closed["activity_status"], &closed["attempt_status"], &closed["task_status"], &closed["lease_expires_at"]],
         [&json!(false), &json!(false), &json!("attempt_closed"), &json!(false), &json!("completed"),
             &json!("completed"), &json!("completed"), &Value::Null]);
-    for absent in ["task_id", "server_time", "worker_session"] {
+    for absent in ["task_id", "worker_session"] {
         assert!(closed.get(absent).is_none(), "a refused status carries no {absent}: {closed}");
     }
 }

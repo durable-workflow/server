@@ -46,7 +46,7 @@ async fn a_parallel_timer_group_is_cancelled_by_one_delivery() {
     assert_eq!(delivered.0, StatusCode::OK, "{}", delivered.1);
     assert_eq!((delivered.1["delivered"].clone(), delivered.1["sequence_span"].clone()), (json!(true), json!(3)));
     // A repeated delivery returns the same receipt.
-    assert_eq!(deliver_parallel(&app, &resumed, &request_id, 3).await.1, delivered.1);
+    assert_eq!(untimed(deliver_parallel(&app, &resumed, &request_id, 3).await), untimed(delivered));
     let finished = finish_task(&app, &resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;

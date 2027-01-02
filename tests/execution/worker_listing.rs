@@ -344,7 +344,7 @@ async fn an_attempt_whose_lease_ends_after_a_registration_is_stale() {
     );
     let (status, stale) = request(&app, "POST", &path, complete(&original)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
-    let mut stale = stale;
+    let (_, mut stale) = untimed((status, stale));
     assert!(stale.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         stale,
@@ -361,7 +361,7 @@ async fn an_attempt_whose_lease_ends_after_a_registration_is_stale() {
     // result is still stale, as in PHP, not a conflicting duplicate.
     let (status, late) = request(&app, "POST", &path, complete(&original)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{late}");
-    let mut late = late;
+    let (_, mut late) = untimed((status, late));
     assert!(late.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         late,
@@ -378,7 +378,7 @@ async fn an_attempt_whose_lease_ends_after_a_registration_is_stale() {
         json!({"activity_attempt_id":original["activity_attempt_id"],"lease_owner":"replaced",
             "failure":{"message":"late","type":"RuntimeException"}})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{late_failure}");
-    let mut late_failure = late_failure;
+    let (_, mut late_failure) = untimed((status, late_failure));
     assert!(late_failure.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         late_failure,

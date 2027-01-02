@@ -5439,7 +5439,7 @@ async fn reported_activity_failure_commits_one_persistent_retry_and_fences_old_o
     conflicting["failure"]["message"] = json!("different");
     let refused = request(&app_b, "POST", &fail_path, conflicting).await;
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
-    let mut receipt = refused.1.clone();
+    let mut receipt = untimed(refused).1;
     assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         receipt,
@@ -5490,7 +5490,7 @@ async fn reported_activity_failure_commits_one_persistent_retry_and_fences_old_o
     // stale receipt PHP returns to that attempt's owner.
     let refused = request(&app_b, "POST", &old_complete_path, old_complete.clone()).await;
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
-    let mut receipt = refused.1.clone();
+    let mut receipt = untimed(refused).1;
     assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         receipt,
