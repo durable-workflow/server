@@ -71,27 +71,53 @@ The workflow sees a message as soon as both are true:
    before the message: its steps, and also the opening of a scope or a delivered
    cancellation.
 2. The workflow goes on because of something behind `seen_through`. That's the end
-   of a step that came from outside, or another message. In a run's first task,
-   it's the start of the run: the workflow first runs up to its first wait.
+   of a step that came from outside, another message, or the start of the run.
 
-At a wait that is still open, it sees all messages that are left. Handlers run
-in the order of the messages, before the workflow goes on.
+So code that reads its messages has one that came before the run's first task from
+the workflow's first line on. A handler gets it as soon as the handler can reach
+the workflow's state:
+
+- a handler that the code registers: when it's registered
+- a handler that is declared outside the code: at the workflow's first step, before
+  that step, and at the latest before the run ends
+
+For example, a run is signalled before a worker picks it up, and its workflow
+records a side effect and then starts a timer: the handler has run before the side
+effect.
+
+At a wait that is still open, the workflow sees all messages that are left.
+Handlers run in the order of the messages, before the workflow goes on.
 
 Some ends stand behind `seen_through` although the code had already gone on from
-them, because the worker recorded them itself: a condition that came true, a
-condition with a time limit of 0, a local activity, a delivered cancellation,
-and a step that the workflow cancelled. If they stand before the message, they
-don't count for the second point. An end behind the message always counts: the
-task that recorded it had the message already. A condition that came true counts
-as going on from the last message before its `ConditionWaitSatisfied`. For a
-race, the end of the step that won it counts, not `SelectionResolved`.
+them, because the worker recorded them only with its completion: a condition
+that came true, a condition with a time limit of 0, a step that the workflow
+cancelled, and a local activity that no other request named before. If they
+stand before the message, they don't count for the second point.
 
-A worker that reads history again during a task sends `history_through` with its
+Every other end counts, also that of a local activity that was reported, and a
+delivered cancellation. If the code went on from one in the middle of its task,
+`history_through` tells the Server, and `seen_through` includes it. If the worker
+was lost before that, the next task's code still has to go on from it.
+
+An end behind the message always counts: the task that recorded it had the
+message already. A condition that came true counts as going on from the last
+message before its `ConditionWaitSatisfied`. For a race, the end of the step that
+won it counts, not `SelectionResolved`.
+
+A task can give the workflow's code more history than it was handed out with: the
+worker reads history again, or goes on from a local activity that it reported, or
+from a cancellation that it delivered. It then sends `history_through` with its
 completion, with the acknowledgement that the workflow waits, with
 `deliver-cancellation`, or with the outcome or the recovery of a local activity:
-the sequence of the last event that its code was given. `422
+the sequence of the last event that the code was given before this request. `422
 invalid_history_through` says that it lies before the event the task was handed
 out with, or after the run's last one.
+
+An SDK in which every wait leaves its own record in history needs neither field.
+The record of the next wait then stands between what the workflow read and a
+message that arrived later, and the first point alone decides. Go is such an SDK: a
+future that lost its `Select` can't be awaited any more. SDKs in which a step can
+be started first and awaited later need both fields.
 
 An update that is applied and has no `UpdateCompleted` is open, and the worker
 runs its handler and answers it:
