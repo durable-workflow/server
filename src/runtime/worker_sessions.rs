@@ -39,10 +39,26 @@ const DEFAULT_MAX_CONCURRENT_ACTIVITIES: i64 = 1;
 /// The registration capability a worker opts in to holding sessions with.
 pub(super) const CAPABILITY: &str = "worker_sessions";
 
+/// Whether any run has used the session `s`.
+macro_rules! used {
+    () => { "EXISTS (SELECT 1 FROM dw_worker_session_runs u WHERE u.namespace=s.namespace AND u.session_id=s.session_id AND u.session_row=s.id)" };
+}
+/// Whether an open run has used the session `s`.
+macro_rules! in_use {
+    () => { "EXISTS (SELECT 1 FROM dw_worker_session_runs u JOIN workflow_runs r ON r.id=u.workflow_run_id WHERE u.namespace=s.namespace AND u.session_id=s.session_id AND u.session_row=s.id AND r.status IN ('pending','running','waiting'))" };
+}
+
 const SESSION_BY_ID: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 AND session_id=$2";
-const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessions WHERE namespace=$1 AND (status='active' OR (status<>'closed' AND ttl_expires_at<=$2 AND (failure_reason IS NULL OR failure_reason<>'ttl_expired'))) ORDER BY id";
+const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessions WHERE namespace=$1 AND (status='active' OR (status<>'closed' AND ttl_expires_at<=$2 AND (failure_reason IS NULL OR failure_reason NOT IN ('ttl_expired','workflows_ended')))) ORDER BY id";
 const SESSIONS_LISTED: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 ORDER BY updated_at DESC,session_id ASC";
-const HELD_SESSIONS: &str = "SELECT COUNT(*) FROM workflow_worker_sessions WHERE namespace=$1 AND lease_owner=$2 AND status='active' AND (lease_expires_at IS NULL OR lease_expires_at>$3) AND session_id<>$4";
+/// The sessions that a worker holds, and whether their workflows have all ended.
+const HELD_SESSIONS: &str = concat!("SELECT s.session_id,CASE WHEN ", used!(), " AND NOT ", in_use!(), " THEN 1 ELSE 0 END AS left_flag FROM workflow_worker_sessions s WHERE s.namespace=$1 AND s.lease_owner=$2 AND s.status='active' AND (s.lease_expires_at IS NULL OR s.lease_expires_at>$3) AND s.session_id<>$4");
+/// Counts the session if workflows have used it and all of them have ended.
+const SESSION_LEFT: &str = concat!("SELECT COUNT(*) FROM workflow_worker_sessions s WHERE s.id=$1 AND ", used!(), " AND NOT ", in_use!());
+/// The session that a run last used under this ID.
+const SESSION_OF_RUN: &str = "SELECT session_row FROM dw_worker_session_runs WHERE workflow_run_id=$1 AND session_id=$2";
+/// An ended run needs its row no more, as long as another run has one.
+const ENDED_RUNS_FORGOTTEN: &str = "DELETE FROM dw_worker_session_runs WHERE namespace=$1 AND session_id=$2 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$3 AND status NOT IN ('pending','running','waiting'))";
 const HOLDER: &str = "SELECT task_queue,status,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
 /// The registration terms a worker session is admitted against.
 const SESSION_REGISTRATION: &str = "SELECT task_queue,capabilities,max_concurrent_worker_sessions,status FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
@@ -77,7 +93,7 @@ pub(super) fn capability() -> Value {
         "activity_options_field":"worker_session","verbs":["create","heartbeat","close"],
         "lifecycle":{"creation":"lazy_create_on_first_admitted_activity_or_explicit_worker_create","renewal":"activity_heartbeat_or_explicit_session_heartbeat",
             "close":"explicit_holder_close","lease_expiry":"session_expires_when_lease_is_not_renewed",
-            "ttl_expiry":"absolute_session_ttl_is_terminal_for_that_session_id"},
+            "ttl_expiry":"the_next_activity_starts_a_new_session_under_the_same_id"},
         "ownership":"single_worker_lease_owner",
         "lease":{"scope":"namespace_session_id","owner":"registered_worker_id","activity_attempt_leases_remain_independent":true},
         "admission":{"queue_routing_first":true,"requires_registered_worker":true,"requires_capabilities":true,"create_if_missing_default":true,
@@ -96,7 +112,7 @@ pub(super) fn capability() -> Value {
         "visibility":["active","closed","expired","failed","orphaned"],
         "statuses":["active","closed","expired","failed","orphaned"],
         "terminal_statuses":["closed"],
-        "terminal_conditions":["explicit_close","ttl_expired","allow_reacquire_after_failure_false"],
+        "terminal_conditions":["explicit_close","allow_reacquire_after_failure_false"],
         "authoring_guidance":["use_for_process_local_state_gpu_memory_or_filesystem_affinity","prefer_ordinary_queued_activities_for_independent_steps",
             "prefer_one_larger_activity_for_atomic_side_effects"],
         "supported":true})
@@ -116,6 +132,9 @@ const CREATE_RULES: &Rules = &[
     ("allow_reacquire_after_failure", &[Rule::Nullable, Rule::Boolean]),
     ("registration_token", REGISTRATION_TOKEN_RULES),
 ];
+/// Why a session has ended that no worker can go on with.
+const TTL_EXPIRED: &str = "ttl_expired";
+const WORKFLOWS_ENDED: &str = "workflows_ended";
 /// The reason an SDK closes a session with when its worker stops.
 const WORKER_SHUTDOWN: &str = "worker_shutdown";
 /// A heartbeat or a close.
@@ -415,6 +434,54 @@ fn compact(options: &Options, session: Option<&Session>) -> Value {
     fields
 }
 
+/// What an activity's session has for the worker that asks.
+enum Place {
+    /// This worker holds the session.
+    Held,
+    /// Its holder is gone, and another worker may go on with it.
+    Orphaned,
+    /// There is none yet, or the one under this ID has ended.
+    New,
+    /// Not now: another worker holds it, or nobody has created it.
+    Later(&'static str, &'static str),
+    /// Never, and why.
+    Gone(String),
+}
+
+/// `used` is the session that the activity's run last used under this ID.
+fn place(options: &Options, held: Option<&Session>, used: Option<i64>, worker_id: &str) -> Place {
+    if held.is_some_and(|held| held.status == "closed") {
+        return Place::Gone("closed".into());
+    }
+    let live = held.filter(|held| held.status == "active");
+    // The application wanted the holder that it had, and no other.
+    if let Some(used) = used
+        && live.is_none_or(|live| live.id != used)
+    {
+        let own = held.filter(|held| held.id == used);
+        if !options.allow_reacquire_after_failure || own.is_some_and(|own| !own.allow_reacquire_after_failure) {
+            return Place::Gone(own.and_then(|own| own.failure_reason.clone()).unwrap_or_else(|| "ended".into()));
+        }
+    }
+    match (live, held) {
+        (Some(live), _) if live.lease_owner.as_deref() == Some(worker_id) => Place::Held,
+        (Some(_), _) => Place::Later("session_owned_by_another_worker", "Worker session is currently leased by another worker."),
+        (None, Some(held)) if held.allow_reacquire_after_failure && options.allow_reacquire_after_failure
+            && !matches!(held.failure_reason.as_deref(), Some(TTL_EXPIRED | WORKFLOWS_ENDED)) => Place::Orphaned,
+        _ if !options.create_if_missing => Place::Later("session_missing", "Worker session does not exist and creation is disabled."),
+        _ => Place::New,
+    }
+}
+
+/// What a claim of a session's activity gets.
+pub(super) enum SessionClaim {
+    Admitted(Value),
+    /// Another worker, or this one later.
+    Refused,
+    /// No worker, ever: what the activity's failure says of the session.
+    Gone(Value),
+}
+
 store_methods! {
     /// `POST /api/worker/sessions`.
     pub(crate) async fn create_worker_session(&self, body: Value) -> Result<Answer> {
@@ -457,7 +524,14 @@ store_methods! {
                         .collect();
                     let limit = DB::optional_number(&current, "max_concurrent_worker_sessions")?.unwrap_or(10);
                     let queue = DB::string(&current, "task_queue")?;
-                    self.acquire(&mut tx, &worker_id, &queue, &capabilities, limit, &options, None).await?
+                    match self.acquire(&mut tx, &worker_id, &queue, &capabilities, limit, &options, None).await? {
+                        Ok(answer) => answer,
+                        Err(_) => {
+                            let closed = self.locked_session(&mut tx, &options.session_id).await?;
+                            failure("session_closed", "Worker session was closed and cannot be reacquired.", StatusCode::CONFLICT,
+                                self.held_view(&mut tx, closed.as_ref()).await?)
+                        }
+                    }
                 }
             },
         };
@@ -465,7 +539,13 @@ store_methods! {
         Ok(answer)
     }
 
-    /// `acquireLocked`.
+    /// Gives `worker_id` the session, a new one or the one it holds already.
+    /// `activity` names the task and the run of the activity that uses it.
+    ///
+    /// A session that has ended never comes back. The next one under its ID has
+    /// a row of its own, so a run can tell it from the one that it used. An
+    /// activity that wants only that one gets the reason why it's gone.
+    #[allow(clippy::too_many_arguments)]
     async fn acquire(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -474,84 +554,137 @@ store_methods! {
         capabilities: &[String],
         limit: i64,
         options: &Options,
-        activity_task: Option<&str>,
-    ) -> Result<Answer> {
+        activity: Option<(&str, &str)>,
+    ) -> Result<std::result::Result<Answer, String>> {
+        let refused = |reason: &str, error: &str, context| Ok(Ok(failure(reason, error, StatusCode::CONFLICT, context)));
         if options.queue.as_deref().is_some_and(|queue| queue != task_queue) {
-            return Ok(failure("session_queue_mismatch", "Worker session queue does not match the worker's task queue.",
-                StatusCode::CONFLICT, Map::new()));
+            return refused("session_queue_mismatch", "Worker session queue does not match the worker's task queue.", Map::new());
         }
         // Requirements are checked before the session is looked up.
         let missing = missing_from(&options.requirements, capabilities);
         if !missing.is_empty() {
-            return Ok(failure("session_requirements_not_met", "Worker does not advertise every worker-session requirement.",
-                StatusCode::CONFLICT, Map::from_iter([("missing_requirements".to_owned(), json!(missing))])));
+            return refused("session_requirements_not_met", "Worker does not advertise every worker-session requirement.",
+                Map::from_iter([("missing_requirements".to_owned(), json!(missing))]));
         }
-        let Some(mut session) = self.locked_session(tx, &options.session_id).await? else {
-            if !options.create_if_missing {
-                return Ok(failure("session_missing", "Worker session does not exist and creation is disabled.",
-                    StatusCode::CONFLICT, Map::new()));
-            }
-            if let Some(refused) = self.session_limit(tx, worker_id, limit, &options.session_id).await? {
-                return Ok(refused);
-            }
-            let at = second(now());
-            Self::query("INSERT INTO workflow_worker_sessions(namespace,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,lease_seconds,ttl_seconds,max_concurrent_activities,create_if_missing,allow_reacquire_after_failure,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
-                .bind(self.namespace.as_ref()).bind(&options.session_id).bind(options.connection.as_deref()).bind(options.queue.as_deref())
-                .bind(DB::document(&json!(options.requirements))).bind(worker_id)
-                .bind(DB::bind_time(after(at, options.lease_seconds)?))
-                .bind(DB::bind_time(after(at, options.ttl_seconds)?))
-                .bind(options.lease_seconds).bind(options.ttl_seconds).bind(options.max_concurrent_activities)
-                .bind(DB::optional_flag(Some(options.create_if_missing))).bind(DB::optional_flag(Some(options.allow_reacquire_after_failure)))
-                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
-                .execute(&mut **tx).await?;
-            self.record_holder(tx, &options.session_id, worker_id).await?;
-            let created = self.locked_session(tx, &options.session_id).await?.expect("the inserted session");
-            return Ok(success("created", self.snapshot(tx, &created).await?, StatusCode::CREATED));
+        let used = match activity {
+            Some((_, run_id)) => Self::session_of_run(tx, run_id, &options.session_id).await?,
+            None => None,
         };
-        if session.status == "active" {
-            if session.lease_owner.as_deref() != Some(worker_id) {
-                let snapshot = self.snapshot(tx, &session).await?;
-                return Ok(failure("session_owned_by_another_worker", "Worker session is currently leased by another worker.",
-                    StatusCode::CONFLICT, with_session(snapshot)));
+        let held = self.locked_session(tx, &options.session_id).await?;
+        let (outcome, session) = match (place(options, held.as_ref(), used, worker_id), held) {
+            (Place::Gone(reason), _) => return Ok(Err(reason)),
+            (Place::Later(reason, error), held) => return refused(reason, error, self.held_view(tx, held.as_ref()).await?),
+            (Place::Held, Some(mut session)) => {
+                // An activity claim also respects the session's activity limit.
+                if let Some((task, _)) = activity
+                    && self.running_session_activities(tx, worker_id, &session.session_id, task).await? >= session.max_concurrent_activities.max(1)
+                {
+                    return refused("session_activity_limit_exceeded", "Worker session has reached max_concurrent_activities.",
+                        self.held_view(tx, Some(&session)).await?);
+                }
+                self.renew(tx, &mut session, options, worker_id).await?;
+                ("reused", session)
             }
-            // An activity claim also respects the session's activity limit.
-            if let Some(task) = activity_task {
-                let running = self.running_session_activities(tx, &session, task).await?;
-                if running >= session.max_concurrent_activities.max(1) {
-                    let snapshot = self.snapshot(tx, &session).await?;
-                    return Ok(failure("session_activity_limit_exceeded", "Worker session has reached max_concurrent_activities.",
-                        StatusCode::CONFLICT, with_session(snapshot)));
+            (place, held) => {
+                if let Some(refused) = self.session_limit(tx, worker_id, limit, &options.session_id).await? {
+                    return Ok(Ok(refused));
+                }
+                match held {
+                    Some(mut session) if matches!(place, Place::Orphaned) => {
+                        self.renew(tx, &mut session, options, worker_id).await?;
+                        ("reacquired", session)
+                    }
+                    ended => {
+                        if let Some(ended) = ended {
+                            Self::query("DELETE FROM workflow_worker_sessions WHERE id=$1").bind(ended.id).execute(&mut **tx).await?;
+                        }
+                        ("created", self.start_session(tx, options, worker_id).await?)
+                    }
                 }
             }
-            self.renew(tx, &mut session, options, worker_id).await?;
-            return Ok(success("reused", self.snapshot(tx, &session).await?, StatusCode::OK));
+        };
+        if let Some((_, run_id)) = activity && used != Some(session.id) {
+            self.record_session_run(tx, &session, run_id, used.is_some()).await?;
         }
-        if session.status == "closed" {
-            let snapshot = self.snapshot(tx, &session).await?;
-            return Ok(failure("session_closed", "Worker session was closed and cannot be reacquired.",
-                StatusCode::CONFLICT, with_session(snapshot)));
-        }
-        if session.failure_reason.as_deref() == Some("ttl_expired") || !session.allow_reacquire_after_failure {
-            let snapshot = self.snapshot(tx, &session).await?;
-            return Ok(failure("session_reacquire_disallowed", "Worker session is terminal and cannot be reacquired.",
-                StatusCode::CONFLICT, with_session(snapshot)));
-        }
-        if !options.allow_reacquire_after_failure {
-            let snapshot = self.snapshot(tx, &session).await?;
-            return Ok(failure("session_reacquire_disallowed", "Worker session options disallow reacquisition after holder failure.",
-                StatusCode::CONFLICT, with_session(snapshot)));
-        }
-        if let Some(refused) = self.session_limit(tx, worker_id, limit, &options.session_id).await? {
-            return Ok(refused);
-        }
-        self.renew(tx, &mut session, options, worker_id).await?;
-        Ok(success("reacquired", self.snapshot(tx, &session).await?, StatusCode::OK))
+        let status = if outcome == "created" { StatusCode::CREATED } else { StatusCode::OK };
+        Ok(Ok(success(outcome, self.snapshot(tx, &session).await?, status)))
     }
 
-    /// The worker session limit, not counting this session.
+    /// What a refusal shows of the session.
+    async fn held_view(&self, tx: &mut Transaction<'_, DB>, held: Option<&Session>) -> Result<Map<String, Value>> {
+        Ok(match held {
+            Some(held) => with_session(self.snapshot(tx, held).await?),
+            None => Map::new(),
+        })
+    }
+
+    async fn start_session(&self, tx: &mut Transaction<'_, DB>, options: &Options, worker_id: &str) -> Result<Session> {
+        let at = second(now());
+        Self::query("INSERT INTO workflow_worker_sessions(namespace,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,lease_seconds,ttl_seconds,max_concurrent_activities,create_if_missing,allow_reacquire_after_failure,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
+            .bind(self.namespace.as_ref()).bind(&options.session_id).bind(options.connection.as_deref()).bind(options.queue.as_deref())
+            .bind(DB::document(&json!(options.requirements))).bind(worker_id)
+            .bind(DB::bind_time(after(at, options.lease_seconds)?))
+            .bind(DB::bind_time(after(at, options.ttl_seconds)?))
+            .bind(options.lease_seconds).bind(options.ttl_seconds).bind(options.max_concurrent_activities)
+            .bind(DB::optional_flag(Some(options.create_if_missing))).bind(DB::optional_flag(Some(options.allow_reacquire_after_failure)))
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .execute(&mut **tx).await?;
+        self.record_holder(tx, &options.session_id, worker_id).await?;
+        Ok(self.locked_session(tx, &options.session_id).await?.expect("the inserted session"))
+    }
+
+    async fn session_of_run(tx: &mut Transaction<'_, DB>, run_id: &str, session_id: &str) -> Result<Option<i64>> {
+        Self::query(SESSION_OF_RUN).bind(run_id).bind(session_id).fetch_optional(&mut **tx).await?
+            .map(|row| DB::number(&row, "session_row")).transpose()
+    }
+
+    /// Notes that the run has used the session. As long as it is open, the
+    /// session stays.
+    async fn record_session_run(&self, tx: &mut Transaction<'_, DB>, session: &Session, run_id: &str, known: bool) -> Result<()> {
+        if known {
+            Self::query("UPDATE dw_worker_session_runs SET session_row=$1 WHERE workflow_run_id=$2 AND session_id=$3")
+                .bind(session.id).bind(run_id).bind(&session.session_id).execute(&mut **tx).await?;
+            return Ok(());
+        }
+        Self::query(ENDED_RUNS_FORGOTTEN).bind(self.namespace.as_ref()).bind(&session.session_id).bind(self.namespace.as_ref())
+            .execute(&mut **tx).await?;
+        Self::query("INSERT INTO dw_worker_session_runs(workflow_run_id,session_id,namespace,session_row) VALUES ($1,$2,$3,$4)")
+            .bind(run_id).bind(&session.session_id).bind(self.namespace.as_ref()).bind(session.id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Deletes a pruned run's uses of sessions, and the ended sessions that no
+    /// other run has used.
+    pub(super) async fn prune_sessions(&self, tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        for row in Self::query("SELECT session_id FROM dw_worker_session_runs WHERE workflow_run_id=$1").bind(run_id).fetch_all(&mut **tx).await? {
+            let session_id = DB::string(&row, "session_id")?;
+            // Asked while the row still says that a workflow has used it.
+            let ended = self.locked_session(tx, &session_id).await?.is_none_or(|session| session.status != "active");
+            Self::query("DELETE FROM dw_worker_session_runs WHERE workflow_run_id=$1 AND session_id=$2").bind(run_id).bind(&session_id).execute(&mut **tx).await?;
+            let others = Self::scalar("SELECT COUNT(*) FROM dw_worker_session_runs WHERE namespace=$1 AND session_id=$2")
+                .bind(self.namespace.as_ref()).bind(&session_id).fetch_one(&mut **tx).await?;
+            if ended && others == 0 {
+                for sql in ["DELETE FROM workflow_worker_sessions WHERE namespace=$1 AND session_id=$2",
+                    "DELETE FROM dw_worker_session_holders WHERE namespace=$1 AND session_id=$2"] {
+                    Self::query(sql).bind(self.namespace.as_ref()).bind(&session_id).execute(&mut **tx).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The worker session limit, not counting this session. One that nothing
+    /// needs any more takes no place, also before its next renewal ends it.
     async fn session_limit(&self, tx: &mut Transaction<'_, DB>, worker_id: &str, limit: i64, session_id: &str) -> Result<Option<Answer>> {
-        let held = Self::scalar(HELD_SESSIONS).bind(self.namespace.as_ref()).bind(worker_id).bind(DB::bind_time(now())).bind(session_id)
-            .fetch_one(&mut **tx).await?;
+        let mut held = 0;
+        for row in Self::query(HELD_SESSIONS).bind(self.namespace.as_ref()).bind(worker_id).bind(DB::bind_time(now())).bind(session_id)
+            .fetch_all(&mut **tx).await?
+        {
+            let left = DB::number(&row, "left_flag")? != 0;
+            if !left || self.running_session_activities(tx, worker_id, &DB::string(&row, "session_id")?, "").await? > 0 {
+                held += 1;
+            }
+        }
         Ok((held >= limit).then(|| failure("worker_session_limit_exceeded", "Worker has reached max_concurrent_worker_sessions.",
             StatusCode::CONFLICT, Map::from_iter([("max_concurrent_worker_sessions".to_owned(), json!(limit))]))))
     }
@@ -586,12 +719,9 @@ store_methods! {
     /// `activeActivityCount`: the owner's running, unexpired attempts of
     /// activities bound to this session, other than one task. An attempt a
     /// replaced registration left behind takes none of the session's slots.
-    async fn running_session_activities(&self, tx: &mut Transaction<'_, DB>, session: &Session, except_task: &str) -> Result<i64> {
-        let Some(owner) = session.lease_owner.as_deref() else {
-            return Ok(0);
-        };
+    async fn running_session_activities(&self, tx: &mut Transaction<'_, DB>, owner: &str, session_id: &str, except_task: &str) -> Result<i64> {
         let running = Self::query(DB::SESSION_RUNNING_ATTEMPTS).bind(self.namespace.as_ref()).bind(DB::bind_time(now())).bind(owner)
-            .bind(session.session_id.as_str()).bind(except_task).fetch_all(&mut **tx).await?;
+            .bind(session_id).bind(except_task).fetch_all(&mut **tx).await?;
         self.current_attempts(tx, owner, &running).await
     }
 
@@ -647,7 +777,8 @@ store_methods! {
         activity_queue: &str,
         activity_connection: Option<&str>,
         task_id: &str,
-    ) -> Result<Option<Value>> {
+        run_id: &str,
+    ) -> Result<SessionClaim> {
         let worker_id = DB::string(worker, "worker_id")?;
         let task_queue = DB::string(worker, "task_queue")?;
         let capabilities: Vec<String> = DB::optional_document_row(worker, "capabilities")?
@@ -659,16 +790,19 @@ store_methods! {
             .collect();
         let limit = DB::optional_number(worker, "max_concurrent_worker_sessions")?.unwrap_or(10);
         let options = session.options(Some(activity_queue), activity_connection);
-        let answer = self.acquire(tx, &worker_id, &task_queue, &capabilities, limit, &options, Some(task_id)).await?;
-        if answer.body["admitted"] != json!(true) {
-            return Ok(None);
+        match self.acquire(tx, &worker_id, &task_queue, &capabilities, limit, &options, Some((task_id, run_id))).await? {
+            Ok(answer) if answer.body["admitted"] == json!(true) => {
+                let row = self.locked_session(tx, &options.session_id).await?;
+                Ok(SessionClaim::Admitted(compact(&options, row.as_ref())))
+            }
+            Ok(_) => Ok(SessionClaim::Refused),
+            Err(reason) => Ok(SessionClaim::Gone(json!({"worker_session_id":options.session_id,"worker_session_reason":reason}))),
         }
-        let row = self.locked_session(tx, &options.session_id).await?;
-        Ok(Some(compact(&options, row.as_ref())))
     }
 
     /// Observe the current admission decision without renewing a session or
-    /// persisting a status change. The claim still owns those effects.
+    /// persisting a status change. The claim still owns those effects, also the
+    /// end of an activity whose session is gone.
     pub(super) async fn session_activity_offerable(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -677,20 +811,19 @@ store_methods! {
         activity_queue: &str,
         activity_connection: Option<&str>,
         task_id: &str,
+        run_id: &str,
     ) -> Result<bool> {
         let worker_id = DB::string(worker, "worker_id")?;
         let limit = DB::optional_number(worker, "max_concurrent_worker_sessions")?.unwrap_or(10);
         let options = session.options(Some(activity_queue), activity_connection);
-        let allowed = match self.current_session(tx, &options.session_id).await? {
-            None => options.create_if_missing,
-            Some((row, _)) if row.status == "active" => {
-                return Ok(row.lease_owner.as_deref() == Some(worker_id.as_str())
-                    && self.running_session_activities(tx, &row, task_id).await? < row.max_concurrent_activities.max(1));
-            }
-            Some((row, _)) => row.status != "closed" && row.failure_reason.as_deref() != Some("ttl_expired")
-                && row.allow_reacquire_after_failure && options.allow_reacquire_after_failure,
-        };
-        Ok(allowed && self.session_limit(tx, &worker_id, limit, &options.session_id).await?.is_none())
+        let used = Self::session_of_run(tx, run_id, &options.session_id).await?;
+        let held = self.current_session(tx, &options.session_id).await?.map(|(session, _)| session);
+        Ok(match (place(&options, held.as_ref(), used, &worker_id), held) {
+            (Place::Gone(_), _) => true,
+            (Place::Later(..), _) => false,
+            (Place::Held, Some(held)) => self.running_session_activities(tx, &worker_id, &held.session_id, task_id).await? < held.max_concurrent_activities.max(1),
+            _ => self.session_limit(tx, &worker_id, limit, &options.session_id).await?.is_none(),
+        })
     }
 
     /// `heartbeatForAttempt`: an activity heartbeat or lease renewal renews
@@ -799,8 +932,8 @@ store_methods! {
     }
 
     /// `DELETE /api/worker/sessions/{sessionId}`. A worker that stops closes its
-    /// sessions too. Their work isn't done, so another worker can take such a
-    /// session over at once, as after a lost holder (Server #2196).
+    /// sessions too. Their work isn't done, so they end as after a lost holder:
+    /// another worker takes such a session over at once, if it may (Server #2196).
     pub(crate) async fn close_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
         let body = checked(&body, LEASE_RULES)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
@@ -814,7 +947,7 @@ store_methods! {
             return Ok(failure("session_not_found", "Worker session was not found.", StatusCode::NOT_FOUND, Map::new()));
         };
         let owner = session.lease_owner.as_deref() == Some(worker_id);
-        let released = owner && body["reason"] == WORKER_SHUTDOWN && session.status != "closed" && session.allow_reacquire_after_failure;
+        let released = owner && body["reason"] == WORKER_SHUTDOWN && session.status != "closed";
         let answer = if released {
             if session.status == "active" {
                 session.status = "orphaned".into();
@@ -907,24 +1040,36 @@ store_methods! {
             return Ok(None);
         };
         let mut session = Self::session(&row)?;
-        if session.status == "closed" || session.failure_reason.as_deref() == Some("ttl_expired") {
+        if session.status == "closed" || matches!(session.failure_reason.as_deref(), Some(TTL_EXPIRED | WORKFLOWS_ENDED)) {
             return Ok(Some((session, false)));
         }
         let at = now();
         let change = if session.ttl_expires_at.is_some_and(|ttl| ttl <= at) {
-            Some(("expired", "ttl_expired"))
+            Some(("expired", TTL_EXPIRED))
         } else if session.status != "active" {
             None
         } else if session.lease_expires_at.is_some_and(|lease| lease <= at) {
             Some(("expired", "lease_expired"))
+        } else if let Some(reason) = self.holder_loss(tx, &session).await? {
+            Some(("orphaned", reason))
+        } else if self.session_left(tx, &session).await? {
+            Some(("expired", WORKFLOWS_ENDED))
         } else {
-            self.holder_loss(tx, &session).await?.map(|reason| ("orphaned", reason))
+            None
         };
         if let Some((status, reason)) = change {
             session.status = status.into();
             session.failure_reason = Some(reason.into());
         }
         Ok(Some((session, change.is_some())))
+    }
+
+    /// Whether nothing needs the session any more: every workflow that has used
+    /// it has ended, and so has the last activity. An abandoned activity can run
+    /// for longer than its workflow.
+    async fn session_left(&self, tx: &mut Transaction<'_, DB>, session: &Session) -> Result<bool> {
+        Ok(Self::scalar(SESSION_LEFT).bind(session.id).fetch_one(&mut **tx).await? > 0
+            && self.running_session_activities(tx, session.lease_owner.as_deref().unwrap_or_default(), &session.session_id, "").await? == 0)
     }
 
     /// Why an active session's holder no longer holds it: its registration
@@ -1091,7 +1236,7 @@ store_methods! {
             "lease_expires_at":wire(session.lease_expires_at),"ttl_expires_at":wire(session.ttl_expires_at),"closed_at":wire(session.closed_at),
             "failure_reason":session.failure_reason,"lease_seconds":session.lease_seconds,"ttl_seconds":session.ttl_seconds,
             "max_concurrent_activities":session.max_concurrent_activities,"create_if_missing":session.create_if_missing,
-            "allow_reacquire_after_failure":session.allow_reacquire_after_failure,"active_activity_count":self.running_session_activities(tx, session, "").await?,
+            "allow_reacquire_after_failure":session.allow_reacquire_after_failure,"active_activity_count":self.running_session_activities(tx, session.lease_owner.as_deref().unwrap_or_default(), &session.session_id, "").await?,
             "last_heartbeat_at":wire(session.last_heartbeat_at),"created_at":wire(session.created_at),"updated_at":wire(session.updated_at)}))
     }
 }

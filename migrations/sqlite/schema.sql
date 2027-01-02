@@ -128,6 +128,14 @@ CREATE TABLE dw_worker_session_holders (
     PRIMARY KEY (namespace, session_id)
 );
 
+CREATE TABLE dw_worker_session_runs (
+    workflow_run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    session_row INTEGER NOT NULL,
+    PRIMARY KEY (workflow_run_id, session_id)
+);
+
 CREATE TABLE dw_stream_reclaims (
     stream_id INTEGER NOT NULL PRIMARY KEY,
     namespace TEXT NOT NULL,
@@ -709,6 +717,7 @@ CREATE INDEX "workflow_worker_registrations_namespace_task_queue_status_index" o
 
 CREATE UNIQUE INDEX "workflow_worker_registrations_worker_id_namespace_unique" on "workflow_worker_registrations" ("worker_id", "namespace");
 
+CREATE INDEX dw_worker_session_runs_session ON dw_worker_session_runs (namespace, session_id);
 CREATE INDEX "workflow_worker_sessions_namespace_lease_owner_status_index" on "workflow_worker_sessions" ("namespace", "lease_owner", "status");
 
 CREATE INDEX "workflow_worker_sessions_namespace_queue_status_index" on "workflow_worker_sessions" ("namespace", "queue", "status");

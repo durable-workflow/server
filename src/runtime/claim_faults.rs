@@ -79,6 +79,7 @@ const OTHERS: &[&str] = &[
     "invalid_worker_definition",
     "query_task_not_found",
     "root_scope_requires_run_cancellation",
+    "run_snapshot_row_missing",
     "rust_capability_not_implemented",
     "task_queue_mismatch",
     "update_closure_requires_terminal_run",

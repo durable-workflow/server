@@ -4,6 +4,7 @@ use super::priority_fairness::FAIRNESS_BATCH;
 use super::signal_payloads::{PreparedControlArguments, PreparedSignal};
 use super::task_candidates::{Candidates, FIRST_PRIORITY, LAST_PRIORITY, Lanes, PAGE, Place, Wanted};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
+use super::worker_sessions::SessionClaim;
 use super::{Result, backend::Backend, envelope, refuse, side_effect_result, text, wire};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -3914,9 +3915,17 @@ where
                         Some(activity) => DB::optional_string(activity, "connection")?,
                         None => None,
                     };
-                    match self.admit_session_activity(tx, &worker, session, &activity_queue, connection.as_deref(), &task_id).await? {
-                        Some(view) => Some(view),
-                        None => continue,
+                    match self.admit_session_activity(tx, &worker, session, &activity_queue, connection.as_deref(), &task_id, &run_id).await? {
+                        SessionClaim::Admitted(view) => Some(view),
+                        SessionClaim::Refused => continue,
+                        // No worker can ever run it, so waiting would keep the
+                        // workflow for ever.
+                        SessionClaim::Gone(lost) => {
+                            if let Some(activity) = &activity {
+                                Self::fail_without_session(tx, &run, activity, &lost).await?;
+                            }
+                            continue;
+                        }
                     }
                 }
                 None => None,

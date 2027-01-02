@@ -857,6 +857,8 @@ where
             .bind(&retry_run).bind(run_number).bind(run_timeout.unwrap_or(0)).bind(DB::optional_time(execution_deadline)).bind(DB::optional_time(run_deadline))
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&failed_run)
             .execute(&mut **tx).await?;
+        // The worker sessions that the failed run used stay for the retry.
+        Self::query("UPDATE dw_worker_session_runs SET workflow_run_id=$1 WHERE workflow_run_id=$2").bind(&retry_run).bind(&failed_run).execute(&mut **tx).await?;
         // The retry takes the failed run's memos and search attributes.
         let memos = Self::inheritable_memos(tx, &failed_run).await?;
         Self::inherit_visibility(tx, memos, &failed_run, &retry_run, &instance, at).await?;
