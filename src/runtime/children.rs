@@ -737,6 +737,17 @@ where
             .bind(task_id).bind(task_status).bind(&parent_run).bind(format!("child:{call_id}")).execute(&mut **tx).await?;
         Ok(())
     }
+
+    /// What history says of an activity that ended as failed in this run. One
+    /// that ran out of time didn't.
+    pub(super) async fn failed_activity(tx: &mut Transaction<'_, DB>, run_id: &str, activity: &str) -> Result<Option<Value>> {
+        let Some(event) = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL).bind(run_id).bind(activity).bind(activity).fetch_optional(&mut **tx).await? else {
+            return Ok(None);
+        };
+        let payload = DB::document_row(&event, "payload")?;
+        Ok((DB::string(&event, "event_type")? == "ActivityFailed" && payload["activity_execution_id"] == activity).then_some(payload))
+    }
+
     /// `startChildRetryIfAvailable`: when the call's retry policy has
     /// attempts left and the failure is retryable, the child instance starts
     /// a new run after the policy's backoff, and the parent keeps waiting on
@@ -804,8 +815,14 @@ where
             Some(row) => Some(DB::document_row(&row, "payload")?),
             None => None,
         };
-        if failed_event.is_some_and(|event| super::child_retries::non_retryable(&policy, &event)) {
-            return Ok(false);
+        if let Some(event) = failed_event {
+            let activity = match event["failed_activity_execution_id"].as_str() {
+                Some(activity) => Self::failed_activity(tx, &failed_run, activity).await?,
+                None => None,
+            };
+            if super::child_retries::non_retryable(&policy, &event, activity.as_ref()) {
+                return Ok(false);
+            }
         }
         // The first run's effective policy, which includes any namespace limit
         // captured at the child's start (server#1473). Older histories record

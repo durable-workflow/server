@@ -75,11 +75,14 @@ pub(super) fn backoff_seconds(policy: &Value, completed: i64) -> i64 {
 }
 
 /// Whether the failure that ended the run, its `WorkflowFailed` event, rules out
-/// a retry: it's marked so, or the policy names its type or class.
-pub(super) fn non_retryable(policy: &Value, event: &Value) -> bool {
+/// a retry: it's marked so, or the policy names its type or class, or that of
+/// the activity whose error it is. Workers name that error in their own way.
+pub(super) fn non_retryable(policy: &Value, event: &Value, activity: Option<&Value>) -> bool {
     let types = error_types(&policy["non_retryable_error_types"]);
     event["non_retryable"] == true
-        || ["exception_type", "exception_class"].iter().filter_map(|key| event[key].as_str()).any(|name| types.iter().any(|known| known == name.trim()))
+        || [Some(event), activity].into_iter().flatten()
+            .flat_map(|failure| [&failure["exception_type"], &failure["exception_class"]])
+            .filter_map(Value::as_str).any(|name| types.iter().any(|known| known == name.trim()))
 }
 
 /// The policy's delays in seconds.
@@ -148,10 +151,12 @@ mod tests {
     #[test]
     fn a_failure_is_non_retryable_by_flag_or_named_type() {
         let policy = json!({"non_retryable_error_types": ["Fatal"]});
-        assert!(non_retryable(&json!({}), &json!({"non_retryable": true})));
-        assert!(!non_retryable(&json!({}), &json!({"non_retryable": false, "exception_class": "Fatal"})));
-        assert!(non_retryable(&policy, &json!({"exception_type": "Fatal"})));
-        assert!(non_retryable(&policy, &json!({"exception_class": "Fatal"})));
-        assert!(!non_retryable(&policy, &json!({"exception_type": "Boom"})));
+        assert!(non_retryable(&json!({}), &json!({"non_retryable": true}), None));
+        assert!(!non_retryable(&json!({}), &json!({"non_retryable": false, "exception_class": "Fatal"}), None));
+        assert!(non_retryable(&policy, &json!({"exception_type": "Fatal"}), None));
+        assert!(non_retryable(&policy, &json!({"exception_class": "Fatal"}), None));
+        assert!(!non_retryable(&policy, &json!({"exception_type": "Boom"}), None));
+        assert!(non_retryable(&policy, &json!({"exception_type": "Boom"}), Some(&json!({"exception_type": "Fatal"}))));
+        assert!(!non_retryable(&policy, &json!({"exception_type": "Boom"}), Some(&json!({"exception_type": "Other"}))));
     }
 }

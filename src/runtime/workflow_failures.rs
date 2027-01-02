@@ -162,8 +162,17 @@ where
         if marker.is_some() {
             return Err(refuse(StatusCode::CONFLICT, "cancellation_interruption_not_active"));
         }
-        let failure = validate(command)?;
+        let mut failure = validate(command)?;
         let run_id = DB::string(run, "id")?;
+        // An activity's error that the workflow didn't handle can be retried no
+        // more than it could in the activity, unless the worker says so.
+        let activity = match &failure.activity_boundary {
+            Some((_, activity)) => Self::failed_activity(tx, &run_id, activity).await?,
+            None => None,
+        };
+        if let Some(activity) = activity.as_ref().filter(|_| !command["non_retryable"].is_boolean()) {
+            failure.non_retryable = activity["non_retryable"] == true;
+        }
         let failure_id = id();
         let at = now();
         let attributed = if let Some((sequence, activity)) = &failure.activity_boundary {
@@ -192,6 +201,9 @@ where
             "exception_class":failure.class,"message":failure.message,"exception":failure.exception,"task":Self::task_snapshot(task)?});
         if let Some(too_late) = too_late {
             payload[super::claims::TOO_LATE] = too_late.clone();
+        }
+        if activity.is_some() {
+            payload["failed_activity_execution_id"] = json!(failure.activity_boundary.as_ref().unwrap().1);
         }
         if attributed {
             payload["failed_step_sequence"] = json!(failure.activity_boundary.as_ref().unwrap().0);

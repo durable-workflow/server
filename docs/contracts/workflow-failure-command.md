@@ -33,6 +33,12 @@ original activity execution ID. Attribute the terminal event only when the last
 actual history event is exactly that ActivityFailed boundary. A false or stale
 claim must not manufacture attribution.
 
+The failure that ended a child decides whether its parent's `retry_policy` runs it
+again, never an earlier one that the child handled. If `fail_workflow` names an
+activity in `failed_activity_execution_id`, and that activity ended as
+`ActivityFailed` in this run, the Server takes a missing `non_retryable` from it,
+and compares the policy's `non_retryable_error_types` with its type and class too.
+
 A failed sequential child resolves its original child call using the new terminal
 failure ID, never an earlier handled activity failure. The original parent receives
 one ChildRunFailed event and one resume task. Native records `non_retryable: true`
