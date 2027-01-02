@@ -730,18 +730,18 @@ where
         workflow: &str,
         mut unread: BTreeSet<&str>,
     ) -> Result<()> {
+        // Only with its own accepted command: any other signal stays and is rejected
+        // when the run closes. A wait that took one has left its sequence in it.
         let mut messages = Vec::new();
-        for row in Self::query("SELECT * FROM workflow_signal_records WHERE workflow_run_id=$1 AND target_scope='instance' AND status='received' AND closed_at IS NULL AND signal_name<>$2")
-            .bind(old).bind(super::message_streams::INTERNAL_SIGNAL).fetch_all(&mut **tx).await?
+        for row in Self::query("SELECT s.* FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_run_id=s.workflow_run_id AND c.command_type='signal' AND c.status='accepted' AND c.target_scope='instance' WHERE s.workflow_run_id=$1 AND s.target_scope='instance' AND s.signal_name<>$2 AND (s.status='received' AND s.closed_at IS NULL OR $3=1 AND s.status='applied' AND s.workflow_sequence IS NULL)")
+            .bind(old).bind(super::message_streams::INTERNAL_SIGNAL).bind(i64::from(!unread.is_empty())).fetch_all(&mut **tx).await?
         {
-            unread.remove(DB::string(&row, "id")?.as_str());
-            messages.push((true, row));
+            if unread.remove(DB::string(&row, "id")?.as_str()) || DB::string(&row, "status")? == "received" {
+                messages.push((true, row));
+            }
         }
-        // A wait that took a signal has left its sequence in it.
-        for signal in unread {
-            let row = Self::query("SELECT * FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2 AND target_scope='instance' AND status='applied' AND workflow_sequence IS NULL AND signal_name<>$3")
-                .bind(signal).bind(old).bind(super::message_streams::INTERNAL_SIGNAL).fetch_optional(&mut **tx).await?;
-            messages.push((true, row.ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_unread_signals"))?));
+        if !unread.is_empty() {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_unread_signals"));
         }
         for row in Self::query("SELECT * FROM workflow_updates WHERE workflow_run_id=$1 AND target_scope='instance' AND status='accepted' AND workflow_sequence IS NULL")
             .bind(old).fetch_all(&mut **tx).await?
@@ -775,24 +775,7 @@ where
         next: &str,
         workflow: &str,
     ) -> Result<()> {
-        let Some(command_id) = DB::optional_string(signal, "workflow_command_id")? else {
-            return Ok(());
-        };
-        let Some(command) = Self::query("SELECT command_type,status,target_scope,workflow_run_id,workflow_instance_id FROM workflow_commands WHERE id=$1")
-            .bind(&command_id).fetch_optional(&mut **tx).await?
-        else {
-            return Ok(());
-        };
-        // Only the signal's own accepted instance command moves; anything
-        // else stays and is rejected when the predecessor closes.
-        if DB::string(&command, "command_type")? != "signal"
-            || DB::string(&command, "status")? != "accepted"
-            || DB::string(&command, "target_scope")? != "instance"
-            || DB::optional_string(&command, "workflow_run_id")? != DB::optional_string(signal, "workflow_run_id")?
-            || DB::optional_string(&command, "workflow_instance_id")? != DB::optional_string(signal, "workflow_instance_id")?
-        {
-            return Ok(());
-        }
+        let command_id = DB::string(signal, "workflow_command_id")?;
         let signal_id = DB::string(signal, "id")?;
         let wait_id = format!("signal-command:{command_id}");
         Self::query("UPDATE workflow_signal_records SET workflow_run_id=$1,resolved_workflow_run_id=$2,signal_wait_id=$3,status='received',applied_at=NULL,closed_at=NULL WHERE id=$4")
