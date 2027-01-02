@@ -64,6 +64,11 @@ const WRITES: &[Write] = &[
         keeps_invariant: "`HISTORY_INSERT` inserts at sequences from the same allocator.",
     },
     Write {
+        file: "runtime/continuations.rs",
+        statement: "INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_command_id,recorded_at) VALUES",
+        keeps_invariant: "`transfer_signals` inserts at sequences from the same allocator, into a run that no worker has seen yet.",
+    },
+    Write {
         file: "runtime/workflow_import.rs",
         statement: "INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_task_id,workflow_command_id,recorded_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         keeps_invariant: "Inserts the history of a run the import creates, and sets that run's \

@@ -27,7 +27,7 @@ async fn renew(app: &Router, worker: &str, workflows: Value) {
 }
 
 /// Every history event of a run, read in pages of 1,000.
-async fn full_history(app: &Router, workflow: &str, run: &Value) -> Vec<Value> {
+pub(super) async fn full_history(app: &Router, workflow: &str, run: &Value) -> Vec<Value> {
     let mut events = Vec::new();
     let mut token: Option<String> = None;
     loop {

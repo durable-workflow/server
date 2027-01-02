@@ -7,19 +7,24 @@ use super::{
     Result,
     backend::Backend,
     external_resolution::PreparedCommands, refuse,
-    store::{Store, id, now, reject_fields},
+    store::{MESSAGE_STREAM_SIGNAL, Store, id, now, reject_fields},
     wire,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub(super) const TARGET_BUILD_PROTOCOL_VERSION: &str = "1.21";
 pub(super) const TARGET_BUILD_CAPABILITY: &str = "continue_as_new_target_build";
 pub(super) const PROMOTED_BUILD_UNAVAILABLE: &str = "promoted_build_unavailable";
 pub(super) const REFUSAL_FIELD: &str = "continue_as_new_refusal";
+
+/// How many signals one statement moves to the next run, and about how many
+/// bytes, because MySQL refuses a statement over `max_allowed_packet`.
+const SIGNALS_TOGETHER: usize = 500;
+const SIGNAL_BYTES_TOGETHER: usize = 1 << 20;
 
 /// The default and largest run list page: the 1,024 runs the list answered
 /// whole before it was paged (Server #1691).
@@ -734,7 +739,7 @@ where
         // when the run closes. A wait that took one has left its sequence in it.
         let mut messages = Vec::new();
         for row in Self::query("SELECT s.* FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_run_id=s.workflow_run_id AND c.command_type='signal' AND c.status='accepted' AND c.target_scope='instance' WHERE s.workflow_run_id=$1 AND s.target_scope='instance' AND s.signal_name<>$2 AND (s.status='received' AND s.closed_at IS NULL OR $3=1 AND s.status='applied' AND s.workflow_sequence IS NULL)")
-            .bind(old).bind(super::message_streams::INTERNAL_SIGNAL).bind(i64::from(!unread.is_empty())).fetch_all(&mut **tx).await?
+            .bind(old).bind(MESSAGE_STREAM_SIGNAL).bind(i64::from(!unread.is_empty())).fetch_all(&mut **tx).await?
         {
             if unread.remove(DB::string(&row, "id")?.as_str()) || DB::string(&row, "status")? == "received" {
                 messages.push((true, row));
@@ -759,39 +764,70 @@ where
             keyed.push((key, signal, row));
         }
         keyed.sort_by(|left, right| left.0.cmp(&right.0));
+        let (mut signals, mut bytes) = (Vec::new(), 0);
         for (_, signal, row) in keyed {
-            if signal {
-                Self::transfer_signal(tx, &row, next, workflow).await?;
+            let update = if signal {
+                bytes += DB::optional_string(&row, "arguments")?.map_or(0, |arguments| arguments.len());
+                signals.push(row);
+                if signals.len() < SIGNALS_TOGETHER && bytes < SIGNAL_BYTES_TOGETHER {
+                    continue;
+                }
+                None
             } else {
-                Self::transfer_update(tx, &row, next, workflow).await?;
+                Some(row)
+            };
+            Self::transfer_signals(tx, &std::mem::take(&mut signals), next, workflow).await?;
+            bytes = 0;
+            if let Some(update) = update {
+                Self::transfer_update(tx, &update, next, workflow).await?;
             }
         }
-        Ok(())
+        Self::transfer_signals(tx, &signals, next, workflow).await
     }
 
-    async fn transfer_signal(
-        tx: &mut Transaction<'_, DB>,
-        signal: &DB::Row,
-        next: &str,
-        workflow: &str,
-    ) -> Result<()> {
-        let command_id = DB::string(signal, "workflow_command_id")?;
-        let signal_id = DB::string(signal, "id")?;
-        let wait_id = format!("signal-command:{command_id}");
-        Self::query("UPDATE workflow_signal_records SET workflow_run_id=$1,resolved_workflow_run_id=$2,signal_wait_id=$3,status='received',applied_at=NULL,closed_at=NULL WHERE id=$4")
-            .bind(next).bind(next).bind(&wait_id).bind(&signal_id).execute(&mut **tx).await?;
-        Self::query("UPDATE workflow_commands SET workflow_run_id=$1,resolved_workflow_run_id=$2,applied_at=NULL WHERE id=$3")
-            .bind(next).bind(next).bind(&command_id).execute(&mut **tx).await?;
-        let mut payload = json!({"workflow_command_id":command_id,"signal_id":signal_id,
-            "workflow_instance_id":workflow,"workflow_run_id":next,
-            "signal_name":DB::string(signal, "signal_name")?,"signal_wait_id":wait_id});
-        if let Some(arguments) = DB::optional_string(signal, "arguments")? {
-            payload["arguments"] = wire(&arguments);
+    /// Each statement moves the whole group: a loop over 10,000 signals held the
+    /// Server's lock for 13 seconds on MySQL (Server #2430). The next run has no
+    /// wait yet that one of them could end. What moves doesn't count towards the
+    /// completion's limit (`Meter::ends_run`), so it isn't charged here.
+    async fn transfer_signals(tx: &mut Transaction<'_, DB>, signals: &[DB::Row], next: &str, workflow: &str) -> Result<()> {
+        if signals.is_empty() {
+            return Ok(());
         }
-        if let Some(codec) = DB::optional_string(signal, "payload_codec")? {
-            payload["payload_codec"] = json!(codec);
+        let ids = signals.iter().map(|signal| DB::string(signal, "workflow_command_id")).collect::<Result<Vec<_>>>()?;
+        let sql = |text: &str| super::sql_text::Sql::new(text, DB::NAME == "MySQL");
+        let mut records = sql("UPDATE workflow_signal_records SET signal_wait_id=CONCAT('signal-command:',workflow_command_id),status='received',applied_at=NULL,closed_at=NULL,workflow_run_id=");
+        records.text(next).push(",resolved_workflow_run_id=").text(next).push(" WHERE workflow_command_id IN ").list(&ids);
+        records.query::<DB>().execute(&mut **tx).await?;
+        let mut commands = sql("UPDATE workflow_commands SET applied_at=NULL,workflow_run_id=");
+        commands.text(next).push(",resolved_workflow_run_id=").text(next).push(" WHERE id IN ").list(&ids);
+        commands.query::<DB>().execute(&mut **tx).await?;
+        let mut read = sql("SELECT * FROM workflow_commands WHERE id IN ");
+        read.list(&ids);
+        let mut commands = HashMap::new();
+        for command in read.query::<DB>().fetch_all(&mut **tx).await? {
+            commands.insert(DB::string(&command, "id")?, command);
         }
-        Self::append(tx, next, "SignalReceived", payload, None, Some(&command_id)).await
+        let at = Self::event_time(tx, next, now()).await?;
+        let sequences = Self::allocate_history_sequences(tx, next, signals.len(), at).await?;
+        let mut events = sql("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_command_id,recorded_at) VALUES ");
+        for (index, ((signal, command_id), sequence)) in signals.iter().zip(&ids).zip(sequences).enumerate() {
+            let name = DB::string(signal, "signal_name")?;
+            let mut payload = json!({"workflow_command_id":command_id,"signal_id":DB::string(signal, "id")?,
+                "workflow_instance_id":workflow,"workflow_run_id":next,
+                "signal_name":name,"signal_wait_id":format!("signal-command:{command_id}")});
+            if let Some(arguments) = DB::optional_string(signal, "arguments")? {
+                payload["arguments"] = wire(&arguments);
+            }
+            if let Some(codec) = DB::optional_string(signal, "payload_codec")? {
+                payload["payload_codec"] = json!(codec);
+            }
+            payload["command"] = Self::snapshot_of(&commands[command_id], Some(name))?;
+            events.push(if index == 0 { "(" } else { ",(" }).text(&id()).push(",").text(next).push(",").number(sequence)
+                .push(",'SignalReceived',").document(payload).push(",").text(command_id).push(",").time(at).push(")");
+        }
+        events.query::<DB>().execute(&mut **tx).await?;
+        tx.summary_changed(next);
+        Ok(())
     }
 
     async fn transfer_update(

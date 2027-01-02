@@ -824,6 +824,38 @@ async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
     lab.close().await;
 }
 
+// One statement moves 500 signals. They keep their order across two of them, and so does an update behind them.
+#[tokio::test]
+async fn many_signals_and_an_update_move_to_the_next_run_in_their_order() {
+    let (lab, task) = Lab::first(json!(["set"])).await;
+    lab.completes(&task, condition(None)).await;
+    for _ in 0..501 {
+        lab.signal("go").await;
+    }
+    let mut task = lab.claim("w").await;
+    for _ in 0..2 {
+        lab.waits(&task).await;
+        task = lab.claim("w").await;
+    }
+    lab.update("set").await;
+    let arrived = Value::Array(close_inventory::full_history(&lab.app, "arrivals", &lab.run["run_id"]).await);
+    let unread = signal_ids(&arrived, "SignalApplied");
+    lab.completes(&task, continues(unread)).await;
+    let (_, run) = request(&lab.app, "GET", "/api/workflows/arrivals", Value::Null).await;
+    assert_ne!(run["run_id"], lab.run["run_id"]);
+    let moved = Value::Array(close_inventory::full_history(&lab.app, "arrivals", &run["run_id"]).await);
+    let messages = |history: &Value| history.as_array().unwrap().iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted")))
+        .map(|event| event["payload"]["workflow_command_id"].clone()).collect::<Vec<_>>();
+    assert_eq!((messages(&moved).len(), messages(&moved)), (502, messages(&arrived)));
+    let sequences: Vec<_> = moved.as_array().unwrap().iter().map(|event| event["sequence"].as_i64().unwrap()).collect();
+    assert_eq!(sequences, (1..=sequences.len() as i64).collect::<Vec<_>>());
+    // They count for the next run's size, which tells a workflow when to continue as new.
+    let (next, now) = (lab.claim("w").await, close_inventory::full_history(&lab.app, "arrivals", &run["run_id"]).await);
+    assert!(now.len() > 502);
+    assert_eq!(next["total_history_events"], now.len(), "{next}");
+    lab.close().await;
+}
+
 /// The signals of a history, by the event that names them.
 fn signal_ids(history: &Value, kind: &str) -> Vec<Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_id"].clone()).collect()
