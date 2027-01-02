@@ -975,18 +975,10 @@ where
     /// Records that don't fit together can refuse a step after others have
     /// ended. That takes back all that this delivery did, as for a worker.
     async fn deliver_where_it_waits(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str, task_id: &str) -> Result<()> {
-        let mut last: Option<(i64, DB::Row, Value)> = None;
-        for row in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' \
+        let tasks = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' \
             AND leased_at=(SELECT MAX(leased_at) FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow')")
-            .bind(run_id).bind(run_id).fetch_all(&mut **tx).await?
-        {
-            let payload = DB::optional_document_row(&row, "payload")?;
-            let order = super::claims::order_of_claims(payload.as_ref());
-            if last.as_ref().is_none_or(|(latest, ..)| order > *latest) {
-                last = Some((order, row, payload.unwrap_or(Value::Null)));
-            }
-        }
-        let Some((_, last, payload)) = last else { return Ok(()) };
+            .bind(run_id).bind(run_id).fetch_all(&mut **tx).await?;
+        let Some((last, Some(payload))) = super::claims::last_claim(tasks, |task| DB::optional_document_row(task, "payload"))? else { return Ok(()) };
         if DB::string(&last, "status")? != "completed" || payload[POINT_KEY].is_null() {
             return Ok(());
         }

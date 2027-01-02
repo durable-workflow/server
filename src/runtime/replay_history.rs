@@ -53,7 +53,7 @@ store_methods! {
     /// it completed the run's last workflow task (Server #1181). `0`: it reads
     /// from the first event. `None`: it doesn't take a part of a history.
     pub(super) async fn kept_through(
-        connection: &mut DB::Connection, worker: &DB::Row, run_id: &str, claimed_task: &str, mode: Option<&str>, last: i64,
+        connection: &mut DB::Connection, worker: &DB::Row, run_id: &str, mode: Option<&str>, last: i64,
     ) -> Result<Option<i64>> {
         let capabilities = DB::optional_document_row(worker, "capabilities")?;
         let manifest = DB::optional_document_row(worker, "capability_manifest")?;
@@ -65,11 +65,14 @@ store_methods! {
         if mode != Some(sticky_execution::STICKY_HIT_EXPECTED) {
             return Ok(Some(0));
         }
-        let completed = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' AND lease_owner=$2 AND id<>$3 ORDER BY id DESC LIMIT 1")
-            .bind(run_id).bind(DB::string(worker, "worker_id")?.as_str()).bind(claimed_task).fetch_optional(connection).await?;
-        Ok(Some(completed
-            .map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten()
-            .and_then(|payload| payload[sticky_execution::CACHED_THROUGH_KEY].as_i64())
+        let completed = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' AND lease_owner=$2 \
+            AND leased_at=(SELECT MAX(leased_at) FROM workflow_tasks WHERE workflow_run_id=$3 AND task_type='workflow' AND status='completed' AND lease_owner=$4)")
+            .bind(run_id).bind(DB::string(worker, "worker_id")?.as_str())
+            .bind(run_id).bind(DB::string(worker, "worker_id")?.as_str()).fetch_all(connection).await?;
+        // Of several at the same time the latest one kept the most.
+        let kept = completed.iter().map(|row| DB::optional_document_row(row, "payload")).collect::<Result<Vec<_>>>()?;
+        Ok(Some(kept.into_iter().flatten()
+            .filter_map(|payload| payload[sticky_execution::CACHED_THROUGH_KEY].as_i64()).max()
             .filter(|through| (1..=last).contains(through))
             .unwrap_or(0)))
     }
@@ -86,7 +89,7 @@ store_methods! {
         for field in ["history_after_sequence", "history_last_sequence"] {
             task.as_object_mut().expect("a task").shift_remove(field);
         }
-        if let Some(after) = Self::kept_through(connection, worker, &run_id, "", Some(mode), through).await? {
+        if let Some(after) = Self::kept_through(connection, worker, &run_id, Some(mode), through).await? {
             task["history_after_sequence"] = json!(after);
             task["history_last_sequence"] = json!(through);
         }

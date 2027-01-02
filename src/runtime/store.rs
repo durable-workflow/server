@@ -4252,7 +4252,7 @@ where
                     // Server #1017: a worker that takes history suffixes and is
                     // expected to hit its cache gets only the events after the
                     // boundary it reported with its previous completion of the run.
-                    let kept = Self::kept_through(&mut **tx, &worker, &run_id, &task_id, sticky_mode, last).await?;
+                    let kept = Self::kept_through(&mut **tx, &worker, &run_id, sticky_mode, last).await?;
                     let after = kept.unwrap_or(0);
                     if let Some((_, snapshot, key)) = tracked {
                         let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, after);

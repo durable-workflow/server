@@ -18,7 +18,6 @@ const CENSUS: &str = "SELECT waits.*,tasks.*,(SELECT COUNT(*) FROM workflow_sign
     (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
 const STOPPING_ACTIVITY: &str = "SELECT e.activity_type,p.attempt_number FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id WHERE p.workflow_run_id=$1 AND p.status='cancelled' AND p.lease_expires_at IS NOT NULL ORDER BY e.sequence LIMIT 1";
 const TASK: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY CASE WHEN status='leased' AND lease_expires_at<=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,CASE WHEN available_at IS NULL THEN 1 ELSE 0 END,available_at,CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,created_at,id LIMIT 1";
-const LAST_TURN: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1";
 const BLOCKED_TASK: &str = "SELECT last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND blocked_since IS NOT NULL ORDER BY id DESC LIMIT 1";
 /// The wait that describes the run: of several conditions or signals the
 /// latest, of other kinds the first. A signal wait whose timeout fired is
@@ -242,11 +241,9 @@ store_methods! {
     /// only waited too long for a worker, or lost one, counts as repaired
     /// too, but was no attempt to continue an idle run.
     async fn last_turn_was_for_an_idle_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
-        let turn = Self::query(LAST_TURN).bind(run_id).fetch_optional(&mut **tx).await?;
-        Ok(match turn {
-            Some(turn) => DB::optional_document_row(&turn, "payload")?.is_some_and(|payload| payload[super::claims::IDLE_REPAIR] == true),
-            None => false,
-        })
+        let turns = Self::query(super::claims::LAST_FINISHED_SQL).bind(run_id).bind(run_id).fetch_all(&mut **tx).await?;
+        Ok(super::claims::last_claim(turns, |turn| DB::optional_document_row(turn, "payload"))?
+            .and_then(|(_, payload)| payload).is_some_and(|payload| payload[super::claims::IDLE_REPAIR] == true))
     }
 
     async fn replay_blocked_reason(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {

@@ -6,7 +6,7 @@
 //! limited to those event types and columns. The transaction keeps what it has
 //! read, and each further use reads only the events recorded since. So a
 //! completion that opens and ends n waits stays linear in n.
-use super::claims::order_of_claims;
+use super::claims::{LAST_FINISHED_SQL, last_claim, order_of_claims};
 use super::{Result, backend::Backend, store::Store, transaction::Transaction};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -589,10 +589,6 @@ impl ConditionWait {
     }
 }
 
-/// More than one at the same time: see [`order_of_claims`].
-const LAST_FINISHED_SQL: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' \
-    AND leased_at=(SELECT MAX(leased_at) FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND status='completed')";
-
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -607,11 +603,8 @@ where
 {
     /// How much of the history the last finished workflow task was handed out with.
     pub(super) async fn finished_claim(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<i64>> {
-        let mut last = None;
-        for row in Self::query(LAST_FINISHED_SQL).bind(run_id).bind(run_id).fetch_all(&mut **tx).await? {
-            last = last.max(Some(order_of_claims(DB::optional_document_row(&row, "payload")?.as_ref())));
-        }
-        Ok(last)
+        let tasks = Self::query(LAST_FINISHED_SQL).bind(run_id).bind(run_id).fetch_all(&mut **tx).await?;
+        Ok(last_claim(tasks, |task| DB::optional_document_row(task, "payload"))?.map(|(_, payload)| order_of_claims(payload.as_ref())))
     }
 
     /// Whether the workflow got a cancellation while it waited at one of these steps.
