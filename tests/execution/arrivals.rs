@@ -1300,6 +1300,24 @@ async fn a_task_that_didnt_leave_the_run_waiting_changes_no_number() {
     }
 }
 
+// The task has the timer's end and the update. The handler cancels a scope, so
+// the workflow goes on from the timer only in the next task, which has the signal.
+#[tokio::test]
+async fn a_task_that_ends_with_an_updates_request_changes_no_number() {
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    let (status, scope) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+    assert_eq!(status, StatusCode::OK, "{scope}");
+    lab.completes(&first, activity_and_timer()).await;
+    let update = lab.update("set").await;
+    let second = lab.claim("w").await;
+    let asks = json!({"type": "request_scope_cancellation", "scope_id": scope["scope_id"], "reason": "enough", "update_id": update});
+    lab.completes(&second, json!([asks, answered(&update)])).await;
+    lab.signal("go").await;
+    let third = lab.claim("w").await;
+    assert_eq!(seen_through(&third["history_events"]), [given(&first); 2], "{third}");
+    lab.close().await;
+}
+
 #[tokio::test]
 async fn a_message_in_the_first_task_says_0() {
     let (lab, first) = Lab::first(json!(["set"])).await;
