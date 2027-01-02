@@ -4775,33 +4775,7 @@ where
         }
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
             .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
-        Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(now()))
-            .bind(&run_id)
-            .execute(&mut *tx)
-            .await?;
-        // A worker that waits for history has accepted the run like one that
-        // completes a task. A run that started before its worker registered
-        // learns here which signals it takes, and gets the next one's task.
-        Self::bind_worker_contract(&mut tx, &task).await?;
-        let queue = DB::string(&run, "queue")?;
-        // A worker that saw the request and waits is inside a shielded scope.
-        // One that was handed its task before the request gets another task.
-        if Self::unseen_cancellation_or_own_event(&mut tx, &run, &payload, None).await? {
-            Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?;
-        }
-        // What this task recorded in a checkpoint asks for the next one here,
-        // too.
-        Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await?;
-        // PHP releases the run and schedules its next message together.
-        Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
-        // A stop receipt that arrived during this claim wakes the scope
-        // delivery the claim held.
-        Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
-        if let Some(turn) = super::scope_checkpoint::start_turn(&payload, &body["workflow_task_attempt"]) {
-            Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?;
-        }
-        Self::release_held_activities(&mut tx, &run).await?;
+        Self::wake_after_wait(&mut tx, &run, &task, &payload).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
@@ -4817,6 +4791,38 @@ where
             json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
             "outcome":"waiting_for_history","recorded":true,"reason":null,"next_task_id":next}),
         )
+    }
+
+    /// The run waits after `task`, which has just ended without a command: its
+    /// worker waits for history, or a local activity's retry isn't due yet.
+    /// What came while the worker had the task gets the run its next one.
+    /// `payload` is what the task holds by now.
+    pub(super) async fn wake_after_wait(tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, payload: &Value) -> Result<()> {
+        let (run_id, task_id, queue) = (DB::string(run, "id")?, DB::string(task, "id")?, DB::string(run, "queue")?);
+        // A run in its first task is `pending`, and its timers don't fire then.
+        Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(now())).bind(&run_id).execute(&mut **tx).await?;
+        // The worker has accepted the run like one that completes a task. A run
+        // that started before its worker registered learns here which signals it
+        // takes, and gets the next one's task.
+        Self::bind_worker_contract(tx, task).await?;
+        // A worker that saw the request and waits is inside a shielded scope.
+        // One that was handed its task before the request gets another task.
+        if Self::unseen_cancellation_or_own_event(tx, run, payload, None).await? {
+            Self::resume_undelivered_cancellation(tx, run, &queue).await?;
+        }
+        // What this task recorded in a checkpoint asks for the next one here,
+        // too.
+        Box::pin(Self::scope_request_resume(tx, &run_id, &task_id, &queue)).await?;
+        Self::enqueue_next_message(tx, &run_id, &queue, None, true).await?;
+        // A stop receipt that arrived during this claim wakes the scope
+        // delivery the claim held.
+        Self::resume_scope_activity_wait_after_claim(tx, &run_id, DB::optional_instant(task, "leased_at")?).await?;
+        if let Some(turn) = super::scope_checkpoint::start_turn(payload, &json!(DB::number(task, "attempt_count")?)) {
+            Self::child_start_turn(tx, &run_id, &task_id, &queue, turn).await?;
+        }
+        Self::release_held_activities(tx, run).await?;
+        Ok(())
     }
 
     /// A workflow task completion, or with `checkpoint` a cancellation scope
@@ -6432,7 +6438,7 @@ where
         // supplies its namespace, independently of the store that woke it.
         // Timers known to wait for an input that arrived in time (Server
         // #2109) come on top of the batch, so they never crowd others out.
-        const DUE: &str = "SELECT t.id,t.workflow_run_id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
+        const DUE: &str = "SELECT t.id,t.workflow_run_id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('pending','running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
         const PASS: &str = "timers";
         const BATCH: usize = 50;
         let limit = BATCH + self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
@@ -6463,7 +6469,7 @@ where
 
     /// Fires these timers in one transaction, if they are still due.
     async fn fire_timers(&self, due: &[super::background_rows::Due]) -> Result<()> {
-        const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('running','waiting') AND t.status='pending'";
+        const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('pending','running','waiting') AND t.status='pending'";
         let mut tx = self.begin().await?;
         let mut left = Vec::new();
         for super::background_rows::Due { id: timer_id, .. } in due {
@@ -7094,6 +7100,13 @@ where
             payload["progress"]["details"].clone(),
             payload["heartbeat_at"].clone(),
         ))
+    }
+
+    /// Whether this ready task is a local activity's retry that isn't due. Its
+    /// time alone doesn't say so: every new task of a Server with a faster
+    /// clock is in the future, too.
+    pub(super) fn paused_retry(task: &DB::Row, payload: &Value) -> Result<bool> {
+        Ok(payload["retry_after_attempt_id"].is_string() && DB::optional_instant(task, "available_at")?.is_some_and(|due| due > now()))
     }
 
     /// A new ready task. As PHP in poll mode, a task it dispatches is stamped

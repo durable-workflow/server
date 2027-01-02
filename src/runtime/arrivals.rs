@@ -14,7 +14,7 @@
 //! - an update that this worker has no handler for, and what arrived after it.
 mod withdrawal;
 
-use super::follow_up_census::{MessageCensus, OPEN_WORKFLOW_TASKS_SQL};
+use super::follow_up_census::MessageCensus;
 use super::store::now;
 use super::transaction::Transaction;
 use super::wait_history::Waits;
@@ -164,14 +164,7 @@ store_methods! {
     ) -> Result<Option<String>> {
         // Server #1683: a completion's follow-up census already counted the
         // open tasks and found whether a message waits.
-        let mut open = match census {
-            Some(census) => census.open_workflow_tasks,
-            None => Self::scalar(OPEN_WORKFLOW_TASKS_SQL).bind(run_id).fetch_one(&mut **tx).await?,
-        };
-        if open != 0 && after_turn {
-            open -= Self::close_message_tasks(tx, run_id).await?;
-        }
-        if open != 0 {
+        if census.is_none_or(|census| census.open_workflow_tasks != 0) && Self::message_turn_open(tx, run_id).await? {
             return Ok(None);
         }
         // Server #2109: a due timer whose wait nothing decides any more
@@ -268,6 +261,9 @@ store_methods! {
         if let Some(position) = position {
             Self::advance_message_cursor(tx, run, &task_id, position).await?;
         }
+        if !events.is_empty() {
+            Self::close_message_tasks(tx, &run_id, &task_id).await?;
+        }
         Ok(events)
     }
 
@@ -333,25 +329,22 @@ store_methods! {
         }), Some(task_id), None).await
     }
 
-    /// Closes the ready tasks that were made for a message which another task
-    /// of the run applied, and returns how many. Nothing is left for them to
-    /// do: the update that one was made for is answered, or it waits for a
-    /// scope's delivery.
-    async fn close_message_tasks(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<i64> {
+    /// Closes the ready tasks that were made for a message which `task_id`, or
+    /// another task before it, has applied. Nothing is left for them to do, and
+    /// a wake-up must not count on one.
+    async fn close_message_tasks(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str) -> Result<()> {
         let messages = Self::waiting_messages(tx, run_id).await?;
-        let mut closed = 0;
-        for row in Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready'")
-            .bind(run_id).fetch_all(&mut **tx).await?
+        for row in Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND id<>$2")
+            .bind(run_id).bind(task_id).fetch_all(&mut **tx).await?
         {
             let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
             let made_for = payload["workflow_signal_id"].as_str().or_else(|| payload["workflow_update_id"].as_str());
             if made_for.is_some_and(|id| messages.iter().all(|message| message.id != id || matches!(message.kind, Kind::Update { applied: true }))) {
                 Self::query("UPDATE workflow_tasks SET status='cancelled',updated_at=$1 WHERE id=$2")
                     .bind(DB::bind_time(now())).bind(DB::string(&row, "id")?).execute(&mut **tx).await?;
-                closed += 1;
             }
         }
-        Ok(closed)
+        Ok(())
     }
 
     /// They can be large, so only what applies or delivers an update reads them.

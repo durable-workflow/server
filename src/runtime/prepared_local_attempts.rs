@@ -1515,6 +1515,7 @@ store_methods! {
             Ok(payload)
         };
         let retried = count < max && kind != Some("schedule_to_close");
+        let mut released = None;
         let (event_type, payload) = if retried {
             let backoff = policy["backoff_seconds"].as_array()
                 .and_then(|values| values.get((count - 1) as usize).or_else(|| values.last()))
@@ -1556,7 +1557,8 @@ store_methods! {
             ] {
                 payload[field] = value;
             }
-            payload["claim_released"] = json!(Self::release_for_retry(tx, run, task_id).await?);
+            released = Self::release_for_retry(tx, &run_id, task_id).await?;
+            payload["claim_released"] = json!(released.is_some());
             ("ActivityRetryScheduled", payload)
         } else {
             let failure_id = id();
@@ -1597,6 +1599,10 @@ store_methods! {
         tx.summary_changed(&run_id);
         let event = Self::query("SELECT id,event_type FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1")
             .bind(&run_id).fetch_one(&mut **tx).await?;
+        if let Some(task) = released {
+            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
+            Self::wake_after_wait(tx, run, &task, &payload).await?;
+        }
         Ok((DB::string(&event, "id")?, DB::string(&event, "event_type")?))
     }
 
@@ -2216,6 +2222,7 @@ store_methods! {
             Self::query("UPDATE activity_attempts SET status=$1,lease_expires_at=NULL,closed_at=$2 WHERE id=$3")
                 .bind(status).bind(DB::bind_time(ended)).bind(attempt_id)
         };
+        let mut released = None;
         let (event_type, payload) = if report["outcome"] == "completed" {
             let result = report["result"].as_str().unwrap_or_default();
             Self::query("UPDATE activity_executions SET status='completed',result=$1,payload_codec='avro',exception=NULL,closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
@@ -2278,7 +2285,8 @@ store_methods! {
                 ] {
                     payload[field] = value;
                 }
-                payload["claim_released"] = json!(Self::release_for_retry(tx, &run, &task_id).await?);
+                released = Self::release_for_retry(tx, &run_id, &task_id).await?;
+                payload["claim_released"] = json!(released.is_some());
                 ("ActivityRetryScheduled", payload)
             } else {
                 let failure_id = id();
@@ -2303,6 +2311,10 @@ store_methods! {
             }
         };
         Self::append(tx, &run_id, event_type, payload, Some(&task_id), None).await?;
+        if let Some(task) = released {
+            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
+            Self::wake_after_wait(tx, &run, &task, &payload).await?;
+        }
         tx.summary_changed(&run_id);
         self.recorded_outcome(tx, &run_id, attempt_id).await
     }
@@ -2310,17 +2322,17 @@ store_methods! {
     /// Ends the task that hosted an attempt when its retry is scheduled, so
     /// that the worker is free during the pause. While another local attempt of
     /// the run is running, the task goes on: without it, that attempt couldn't
-    /// report how it ended. Returns whether the task ended.
-    async fn release_for_retry(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str) -> Result<bool> {
+    /// report how it ended. Returns the task if it ended.
+    async fn release_for_retry(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str) -> Result<Option<DB::Row>> {
         let running = Self::scalar("SELECT COUNT(*) FROM activity_attempts a JOIN workflow_tasks t ON t.id=a.workflow_task_id WHERE a.workflow_run_id=$1 AND a.status='running' AND t.task_type='workflow'")
-            .bind(DB::string(run, "id")?).fetch_one(&mut **tx).await?;
+            .bind(run_id).fetch_one(&mut **tx).await?;
         if running != 0 {
-            return Ok(false);
+            return Ok(None);
         }
+        let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
             .bind(task_id).execute(&mut **tx).await?;
-        Self::release_held_activities(tx, run).await?;
-        Ok(true)
+        Ok(Some(task))
     }
 
     /// `PortableLocalActivityCleanup::snapshot` for the run's request: the

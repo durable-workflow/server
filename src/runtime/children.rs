@@ -224,10 +224,10 @@ where
         for task in &tasks {
             let status = DB::string(task, "status")?;
             // A ready task replays the parent. A leased one may already be
-            // reading older history, also in a cleanup (Server #2195).
-            if status != "ready"
-                || DB::document_row(task, "payload")?["workflow_update_id"].is_string()
-            {
+            // reading older history, also in a cleanup (Server #2195). A local
+            // activity's retry that isn't due keeps the parent waiting.
+            let payload = DB::document_row(task, "payload")?;
+            if status != "ready" || payload["workflow_update_id"].is_string() || Self::paused_retry(task, &payload)? {
                 continue;
             }
             let id = DB::string(task, "id")?;
@@ -473,13 +473,14 @@ where
         if open == 0 {
             return Ok(None);
         }
-        let ready = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND id<>$2 ORDER BY id LIMIT 1001")
+        let ready = Self::query("SELECT payload,available_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND id<>$2 ORDER BY id LIMIT 1001")
             .bind(run_id)
             .bind(task_id)
             .fetch_all(&mut **tx)
             .await?;
         for task in &ready {
-            if DB::document_row(task, "payload")?["workflow_update_id"].as_str().is_none() {
+            let payload = DB::document_row(task, "payload")?;
+            if !payload["workflow_update_id"].is_string() && !Self::paused_retry(task, &payload)? {
                 return Ok(None);
             }
         }
