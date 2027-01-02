@@ -110,6 +110,49 @@ async fn a_child_fails_its_parent_when_attempts_run_out_or_the_failure_is_not_re
     }
 }
 
+/// The failure that ended the child decides about its retry. If that's the error
+/// of an activity, the Server knows what it was, whatever the worker calls it.
+#[tokio::test]
+async fn an_activitys_error_stops_a_childs_retry_unless_the_child_handled_it() {
+    let uncaught = |activity: &str| json!({"failed_step_sequence":1,"failed_activity_execution_id":activity});
+    let named = ["Declined"];
+    for (case, flag, types, sent, retried) in [
+        ("handled", true, &[][..], json!({}), true),
+        ("handled, a named type", false, &named[..], json!({}), true),
+        ("uncaught", true, &[], uncaught("activity"), false),
+        ("uncaught, but retryable for the worker", true, &[], json!({"failed_step_sequence":1,"failed_activity_execution_id":"activity","non_retryable":false}), true),
+        ("uncaught and retryable", false, &[], uncaught("activity"), true),
+        ("uncaught, a named type", false, &named, uncaught("activity"), false),
+        ("another activity", true, &named, uncaught("another"), true),
+    ] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        parent_with_child(&app, "activity", json!({"retry_policy":{"max_attempts":2,"non_retryable_error_types":types}})).await;
+        let first = child_task(&app).await;
+        let (status, body) = finish_task(&app, &first, json!([{"type":"schedule_activity","activity_type":"charge","arguments":envelope(Payload::Array(vec![])),"retry_policy":{"max_attempts":1}}])).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        register(&app, "activities", json!([]), json!(["charge"])).await;
+        let activity = poll(&app, "activities", "activity").await;
+        let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
+            json!({"lease_owner":"activities","activity_attempt_id":activity["activity_attempt_id"],
+                "failure":{"message":"declined","type":"Declined","non_retryable":flag}})).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let task = child_task(&app).await;
+        let failed = task["history_events"].as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap();
+        let mut command = json!({"type":"fail_workflow","message":"it failed","exception_type":"ActivityError"});
+        for (field, value) in sent.as_object().unwrap() {
+            command[field] = if value == "activity" { failed["payload"]["activity_execution_id"].clone() } else { value.clone() };
+        }
+        let (status, body) = finish_task(&app, &task, json!([command])).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("failed")), "{case}: {body}");
+        let next = poll(&app, "worker", "workflow").await;
+        assert_eq!(next["workflow_type"], if retried { "child" } else { "echo" }, "{case}: {next}");
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
 #[tokio::test]
 async fn a_backoff_delays_the_retried_run() {
     let database = TestDatabase::new().await;
