@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "153"
+  version: "154"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -5053,6 +5053,27 @@ components:
                   Optional for value-inferred commands. When present, every key
                   must name an attribute in this command and every declaration
                   is validated without inference fallback.
+        - if:
+            properties:
+              type: { const: continue_as_new }
+            required: [type]
+          then:
+            properties:
+              unread_signals:
+                type: [array, "null"]
+                items: { type: string, minLength: 1 }
+                description: >
+                  The signal_id of each signal in the run's history that the
+                  workflow hasn't taken: no handler has started for it, and no
+                  wait has taken it. The next run gets these signals, together
+                  with those that no task has applied, in the order in which
+                  they arrived. A signal that isn't named here is lost if a
+                  task has applied it. The messages of a stream come as signals
+                  named __durable_workflow_message_stream, and move by the
+                  stream's cursor: the worker must not name them. The ID of one
+                  of them, or of anything but a signal of this run that no wait
+                  has taken, is refused with 422 invalid_unread_signals. The list
+                  has no limit of its own.
         - if:
             properties:
               type: { const: open_condition_wait }

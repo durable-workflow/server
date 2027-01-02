@@ -32,6 +32,7 @@ const VALUES: &[&str] = &[
     "invalid_signal_name",
     "invalid_signal_timeout",
     "invalid_timer_delay",
+    "invalid_unread_signals",
     "invalid_update_failure",
     "invalid_update_result",
     "invalid_version_marker",

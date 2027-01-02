@@ -774,6 +774,11 @@ async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
     lab.append(1..3).await;
     let task = lab.claim("w").await;
     lab.append(3..4).await;
+    // They move with the stream, so the worker can't name their signals.
+    let signals = signal_ids(&task["history_events"], "SignalApplied");
+    assert!(!signals.is_empty(), "{task}");
+    let (status, body) = lab.call(&task, "complete", json!({"commands": continues(signals)})).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_unread_signals")), "{body}");
     let (status, body) = lab.call(&task, "complete", json!({"commands": [{"type": "continue_as_new", "arguments": envelope(Payload::Array(vec![]))}],
         "message_stream_cursors": [{"stream_name": "inbox", "through_position": 1}]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -784,6 +789,110 @@ async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
     let history = run_history(&lab.app, &run["workflow_id"], &run["run_id"]).await;
     let rows: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalReceived").map(|event| event["payload"].to_string()).collect();
     assert_eq!(rows.len(), 4, "{rows:?}");
+    lab.close().await;
+}
+
+/// The signals of a history, by the event that names them.
+fn signal_ids(history: &Value, kind: &str) -> Vec<Value> {
+    history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_id"].clone()).collect()
+}
+
+fn continues(unread: impl Into<Value>) -> Value {
+    json!([{"type": "continue_as_new", "arguments": envelope(Payload::Array(vec![])), "unread_signals": unread.into()}])
+}
+
+// A task gives the worker each signal that the workflow declares, or that comes
+// while a condition is open. If the workflow hasn't taken it before it continues
+// as new, the next run gets it, and the one after that too (Server #2429).
+#[tokio::test]
+async fn a_signal_that_the_workflow_has_not_taken_moves_to_the_next_run() {
+    for declared in [true, false] {
+        let updates = if declared { json!(["set"]) } else { json!([]) };
+        let (lab, task) = Lab::first(updates).await;
+        let app = &lab.app;
+        lab.completes(&task, if declared { activity() } else { condition(None) }).await;
+        let named = json!({"input": envelope(Payload::Array(vec![])), "request_id": "once"});
+        let (status, accepted) = request(app, "POST", "/api/workflows/arrivals/signal/go", named.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        lab.signal("go").await;
+        lab.signal("go").await;
+        if declared {
+            redrive::complete_activity(app, &lab.poll("w", "activity").await).await;
+        }
+        let mut task = lab.claim("w").await;
+        let mut arrived = signal_ids(&task["history_events"], "SignalReceived");
+        assert_eq!((arrived.len(), &signal_ids(&task["history_events"], "SignalApplied")), (3, &arrived), "{task}");
+        // The workflow takes the second one.
+        arrived.remove(1);
+        let unread = vec![arrived[1].clone(), arrived[0].clone()];
+        if !declared {
+            // Nothing takes the last one: no condition is open any more.
+            lab.completes(&task, json!([{"type": "resolve_condition_wait", "sequence": 1}, activity()[0]])).await;
+            lab.signal("go").await;
+            redrive::complete_activity(app, &lab.poll("w", "activity").await).await;
+            task = lab.claim("w").await;
+            arrived.push(signal_ids(&task["history_events"], "SignalReceived").pop().unwrap());
+            assert_eq!(signal_ids(&task["history_events"], "SignalApplied").len(), 3, "{task}");
+        }
+        lab.completes(&task, continues(unread)).await;
+
+        let next = lab.claim("w").await;
+        assert_ne!(next["run_id"], task["run_id"]);
+        assert_eq!(signal_ids(&next["history_events"], "SignalReceived"), arrived, "{next}");
+        // A worker may also name one that no task has applied. It moves anyway.
+        lab.completes(&next, continues(arrived.clone())).await;
+
+        let mut last = lab.claim("w").await;
+        assert_eq!(signal_ids(&last["history_events"], "SignalReceived"), arrived, "{last}");
+        let (status, again) = request(app, "POST", "/api/workflows/arrivals/signal/go", named).await;
+        assert_eq!((status, &again["command_id"]), (StatusCode::ACCEPTED, &accepted["command_id"]), "{again}");
+        if !declared {
+            lab.completes(&last, json!([{"type": "open_signal_wait", "signal_name": "go"}])).await;
+            last = lab.claim("w").await;
+            assert_eq!(signal_ids(&last["history_events"], "SignalApplied"), arrived[..1], "{last}");
+            // A wait has taken it, so it can't be unread.
+            let (status, refused) = lab.call(&last, "complete", json!({"commands": continues(arrived[..1].to_vec())})).await;
+            assert_eq!((status, &refused["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_unread_signals")), "{refused}");
+        }
+        assert_eq!(signal_ids(&last["history_events"], "SignalReceived"), arrived, "the repeated request adds nothing");
+        // The runs that gave them on can be exported, although the record of the signals has moved.
+        for run in [&lab.run["run_id"], &next["run_id"]] {
+            let (status, bundle) = request(app, "GET", &format!("/api/workflows/arrivals/runs/{}/history/export", run.as_str().unwrap()), Value::Null).await;
+            assert_eq!((status, &bundle["history_complete"]), (StatusCode::OK, &json!(true)), "{bundle}");
+        }
+        lab.close().await;
+    }
+}
+
+#[tokio::test]
+async fn only_signals_of_the_run_can_be_unread() {
+    let lab = Lab::with(json!(["set"]), condition(None)).await;
+    lab.signal("go").await;
+    let task = lab.claim("w").await;
+    let signal = signal_ids(&task["history_events"], "SignalApplied").remove(0);
+    for wrong in [json!([signal, "another"]), json!([task["run_id"]])] {
+        let (status, refused) = lab.call(&task, "complete", json!({"commands": continues(wrong.clone())})).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_unread_signals")), "{wrong}: {refused}");
+    }
+    // Nothing of them is recorded, and the same task goes on.
+    lab.completes(&task, continues(json!([signal, signal]))).await;
+    let next = lab.claim("w").await;
+    assert_eq!(signal_ids(&next["history_events"], "SignalReceived"), [signal], "{next}");
+    lab.close().await;
+
+    // After a requested cancellation there's no next run to move them to.
+    let lab = Lab::with(json!(["set"]), condition(None)).await;
+    lab.signal("go").await;
+    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 60})).await;
+    assert!(status.is_success(), "{body}");
+    let task = lab.claim("w").await;
+    let unread = signal_ids(&task["history_events"], "SignalApplied");
+    assert_eq!(unread.len(), 1, "{task}");
+    let (status, body) = lab.call(&task, "deliver-cancellation", json!({"request_id": task["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "condition"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    lab.completes(&task, continues(unread)).await;
+    let (_, run) = request(&lab.app, "GET", "/api/workflows/arrivals", Value::Null).await;
+    assert_eq!((&run["run_id"], &run["status"]), (&lab.run["run_id"], &json!("cancelled")), "{run}");
     lab.close().await;
 }
 
@@ -1395,6 +1504,44 @@ async fn a_signal_that_no_task_took_goes_to_the_next_run() {
         }
         lab.close().await;
     }
+}
+
+// The worker can't make the end of its run smaller, so what the Server writes
+// for the messages that are left doesn't count towards a completion's limit.
+#[tokio::test]
+async fn a_run_ends_with_more_signals_than_one_completion_may_write_events() {
+    let limited = |lab: &Lab| router(lab.runtime.clone().with_structural_limits(durable_workflow_server::runtime::StructuralLimits {
+        history_events: Some(2), ..Default::default()
+    }));
+    for ends in [json!({"type": "continue_as_new"}), completes_run(), json!({"type": "fail_workflow", "message": "no"})] {
+        let mut lab = Lab::with(json!([]), json!([{"type": "open_signal_wait", "signal_name": "x"}])).await;
+        for _ in 0..5 {
+            lab.signal("x").await;
+        }
+        let task = lab.claim("w").await;
+        assert_eq!(seen(&task["history_events"]), ["signal x"], "{task}");
+        lab.app = limited(&lab);
+        lab.completes(&task, json!([ends])).await;
+        if ends["type"] == "continue_as_new" {
+            let next = lab.claim("w").await;
+            assert_eq!(signal_ids(&next["history_events"], "SignalReceived").len(), 4, "{next}");
+        } else {
+            let history = lab.history().await;
+            assert_eq!(history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalRejected").count(), 4, "{history}");
+        }
+        lab.close().await;
+    }
+    // The same for signals that the worker has and the workflow didn't take.
+    let mut lab = Lab::with(json!([]), condition(None)).await;
+    for _ in 0..5 {
+        lab.signal("x").await;
+    }
+    let task = lab.claim("w").await;
+    let unread = signal_ids(&task["history_events"], "SignalApplied");
+    lab.app = limited(&lab);
+    lab.completes(&task, continues(unread.clone())).await;
+    assert_eq!(signal_ids(&lab.claim("w").await["history_events"], "SignalReceived"), unread);
+    lab.close().await;
 }
 
 // The time limit passes while the worker still has the task that opened the
