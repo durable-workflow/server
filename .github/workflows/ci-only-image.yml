@@ -12,7 +12,7 @@ jobs:
       # The candidate, without this commit.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
-          ref: 89598666a54f2d5ccb17e183a059b3487beec57e
+          ref: b10e0f1be60ff882f71687a053978fb1508e2df2
           persist-credentials: false
           fetch-depth: 0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
@@ -28,10 +28,10 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             DW_SERVER_VERSION=3.86.0
-          tags: general-srv374-386:rc6
+          tags: general-srv374-386:rc7
           labels: |
-            org.opencontainers.image.revision=89598666a54f2d5ccb17e183a059b3487beec57e
-            io.durable-workflow.pulls-since-3.85.0=#2412, #2414, #2417, #2418, #2420, #2421, #2422, #2405 and #2410
+            org.opencontainers.image.revision=b10e0f1be60ff882f71687a053978fb1508e2df2
+            io.durable-workflow.pulls-since-3.85.0=#2412, #2414, #2417, #2418, #2420, #2421, #2422, #2423, #2405 and #2425
       - name: Name the image
         env:
           MANIFEST: ${{ steps.build.outputs.digest }}
