@@ -1,4 +1,4 @@
-name: Image of server#2390
+name: Image of server#2438
 on:
   push:
     branches: [general/ci-only-cleanup]
@@ -12,7 +12,7 @@ jobs:
       # The candidate, without this commit.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
-          ref: e9adea7d86754a2e551e598f0daa50f3ceadf374
+          ref: 6ff758547bfa05af0af3ec2426f15cdb1123d89c
           persist-credentials: false
           fetch-depth: 0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
@@ -28,9 +28,9 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             DW_SERVER_VERSION=3.86.0
-          tags: general-srv374-cleanup:a
+          tags: general-srv374-groups:a
           labels: |
-            org.opencontainers.image.revision=e9adea7d86754a2e551e598f0daa50f3ceadf374
+            org.opencontainers.image.revision=6ff758547bfa05af0af3ec2426f15cdb1123d89c
             io.durable-workflow.pulls-since-3.86.0=#2428, #2430 and #2390
       - name: Name the image
         env:
