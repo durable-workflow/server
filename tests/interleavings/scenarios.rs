@@ -488,7 +488,8 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
-            opening: "start,register[u],poll-workflow,turn-step,cancel,poll-workflow,turn-step",
+            // A worker has the cancellation, and hasn't delivered it yet.
+            opening: "start,register[u],poll-workflow,turn-step,cancel,poll-workflow",
             states: (60, 1500),
             walks: (3, 200),
         },

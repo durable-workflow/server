@@ -392,6 +392,38 @@ async fn an_applied_update_is_answered_after_the_runs_cancellation() {
     lab.close().await;
 }
 
+// A message arrives while the worker has the run's cancellation, which then
+// waits for a child to stop. That can take the whole cleanup, so the message
+// gets a task of its own. That task's cancellation waits for the same child,
+// and a message that is already applied asks for no third one.
+#[tokio::test]
+async fn a_message_gets_its_task_while_the_cancellation_waits_for_a_child() {
+    for kind in ["signal", "update"] {
+        let lab = Lab::new(json!([{"type": "start_child_workflow", "workflow_type": "child", "queue": "elsewhere",
+            "arguments": envelope(Payload::Array(vec![])), "cancellation_policy": "wait_cancellation_completed"}])).await;
+        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let at_child = json!({"request_id": body["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "child"});
+        let task = lab.claim("w").await;
+        match kind {
+            "signal" => lab.signal("go").await,
+            _ => drop(lab.update("set").await),
+        }
+        for (task, applied) in [(Some(task), 0), (None, 1)] {
+            let task = match task {
+                Some(task) => task,
+                None => lab.claim("w").await,
+            };
+            assert_eq!(seen(&task["history_events"]).len(), applied, "{kind}: {task}");
+            let (status, answer) = lab.call(&task, "deliver-cancellation", at_child.clone()).await;
+            assert_eq!((status, &answer["reason"]), (StatusCode::OK, &json!("cancellation_waiting_for_child")), "{kind}: {answer}");
+        }
+        let third = lab.poll("w", "workflow").await;
+        assert!(third.is_null(), "{kind}: {third}");
+        lab.close().await;
+    }
+}
+
 // Upgrade the Server first, then the workers: until its worker is replaced, a
 // run waits. The old worker gets no workflow task any more, and what it still
 // sends for one it already had is refused.
