@@ -1346,45 +1346,6 @@ where
         Ok(())
     }
 
-    /// Whether the run's accepted updates can no longer be delivered: its
-    /// cancellation was requested, and the workflow has had a turn since.
-    pub(super) async fn updates_held(executor: &mut DB::Connection, run_id: &str) -> Result<bool> {
-        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
-            .bind(run_id).fetch_optional(&mut *executor).await?;
-        match cancelled {
-            Some(run) => Self::turn_since(executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await,
-            None => Ok(false),
-        }
-    }
-
-    /// Closes the ready update tasks of a run whose updates are held. The
-    /// updates stay accepted and close with the run, which needs no task. What
-    /// asks whether a run has an open workflow task would count one that no
-    /// worker ever gets. An update that a task has applied still gets its
-    /// answer, so its task stays.
-    pub(super) async fn retire_held_updates(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
-        if !Self::updates_held(tx, run_id).await? {
-            return Ok(());
-        }
-        for update in Self::query("SELECT id FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND applied_at IS NULL")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
-            let wait = format!("update:{}", DB::string(&update, "id")?);
-            let Some(task) = Self::query("SELECT t.id FROM workflow_run_waits w JOIN workflow_tasks t ON t.id=w.task_id WHERE w.workflow_run_id=$1 AND w.wait_id=$2 AND w.kind='update' AND w.status='open' AND t.status='ready'")
-                .bind(run_id).bind(&wait).fetch_optional(&mut **tx).await?
-            else {
-                continue;
-            };
-            let at = now();
-            Self::query("UPDATE workflow_tasks SET status='cancelled',updated_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(DB::string(&task, "id")?).execute(&mut **tx).await?;
-            Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_id=NULL,task_type=NULL,task_status=NULL,updated_at=$1 WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='update' AND status='open'")
-                .bind(DB::bind_time(at)).bind(run_id).bind(&wait).execute(&mut **tx).await?;
-            tx.summary_changed(run_id);
-        }
-        Ok(())
-    }
-
     /// Returns a task whose commands can't follow the cancellation that was
     /// requested while the worker ran it.
     pub(super) async fn release_behind_request(

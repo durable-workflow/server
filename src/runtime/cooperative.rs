@@ -896,6 +896,8 @@ where
             if let Some(ordinal) = turn {
                 Self::advance_workflow_turn(tx, &run_id, ordinal, task_id).await?;
             }
+            // What arrived since this task was handed out doesn't wait along.
+            Self::enqueue_next_message(tx, &run_id, &DB::string(run, "queue")?, None, true).await?;
             tx.summary_changed(&run_id);
             return Ok(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,"request_id":null,
                 "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,

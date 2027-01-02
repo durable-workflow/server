@@ -464,10 +464,6 @@ pub(crate) struct World {
     unconfirmed_used: u8,
     reservations_lost: u8,
     blocks_used: u8,
-    /// A turn of the workflow has seen the run's cancellation. From then on
-    /// the Server holds the run's updates and closes them with the run
-    /// (docs/contracts/terminal-update-closure.md).
-    updates_held: bool,
     pub(crate) history: Vec<Value>,
     pub(crate) status: String,
     pub(crate) debug: Value,
@@ -517,7 +513,6 @@ impl World {
             unconfirmed_used: 0,
             reservations_lost: 0,
             blocks_used: 0,
-            updates_held: false,
             history: Vec::new(),
             status: "none".into(),
             debug: Value::Null,
@@ -738,7 +733,7 @@ impl World {
             (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token, held.reserved)
         })));
         state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, (self.restarts_used, self.unconfirmed_used, self.reservations_lost), self.turned,
-            self.blocks_used, self.paused().is_some(), self.updates_held)));
+            self.blocks_used, self.paused().is_some())));
         state.push(format!("run {}", self.status));
         for event in &self.history {
             let payload = &event["payload"];
@@ -959,7 +954,7 @@ impl World {
                 ),
             ));
         }
-        let open = self.deliverable_updates();
+        let open = self.open_updates();
         if !open.is_empty() {
             return Err(fail(
                 "update-closes",
@@ -1005,11 +1000,11 @@ impl World {
             .collect()
     }
 
-    /// The open updates that still need a workflow task.
-    fn deliverable_updates(&self) -> Vec<String> {
-        if self.updates_held { Vec::new() } else { self.open_updates() }
+    fn recorded<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.history.iter().filter(move |event| event["event_type"] == kind)
     }
 
+    /// The open updates that need a workflow task.
     fn open_updates(&self) -> Vec<String> {
         let closed: BTreeSet<&str> = self
             .history
@@ -1017,11 +1012,13 @@ impl World {
             .filter(|e| matches!(e["event_type"].as_str(), Some("UpdateCompleted" | "UpdateFailed" | "UpdateRejected")))
             .filter_map(|e| e["payload"]["update_id"].as_str())
             .collect();
-        self.history
-            .iter()
-            .filter(|e| e["event_type"] == "UpdateAccepted")
+        // A delivery of the run's cancellation that waits for a step to stop has
+        // given back a task, and the next one answers what that task applied.
+        let waits = self.recorded("CooperativeCancellationRequested").count() > self.recorded("CooperativeCancellationDelivered").count();
+        let applied: BTreeSet<&str> = self.recorded("UpdateApplied").filter(|_| waits).filter_map(|e| e["payload"]["update_id"].as_str()).collect();
+        self.recorded("UpdateAccepted")
             .filter_map(|e| e["payload"]["update_id"].as_str())
-            .filter(|id| !closed.contains(id))
+            .filter(|id| !closed.contains(id) && !applied.contains(id))
             .map(str::to_owned)
             .collect()
     }
@@ -1417,9 +1414,6 @@ impl World {
         if self.checking {
             self.check_arrivals(&history)?;
         }
-        if task["cancellation_request"].is_object() {
-            self.updates_held = true;
-        }
         let named = [task["resume_source_kind"].clone(), task["resume_source_id"].clone()];
         let before = self.sources.insert(id.clone(), named.clone());
         let again = before.is_some();
@@ -1474,7 +1468,7 @@ impl World {
                 break;
             }
             let held = signal && leaving.iter().any(|wait| wait["signal_name"] == event["payload"]["signal_name"]);
-            if held || signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
+            if held || signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && answered.contains(&id) {
                 continue;
             }
             if !signal && !declares("updates", &event["payload"]["update_name"]) {
@@ -2273,7 +2267,7 @@ impl World {
                     ),
                 ));
             }
-            let open = self.deliverable_updates();
+            let open = self.open_updates();
             if !open.is_empty() && !pausing {
                 return Err(fail("update-closes", format!("the worker drained every task, yet update(s) {open:?} are open")));
             }

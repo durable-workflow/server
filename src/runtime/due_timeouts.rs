@@ -104,9 +104,7 @@ store_methods! {
         Ok(match update {
             _ if applied.is_some() => true,
             Some(update) if DB::optional_instant(&update, "applied_at")?.is_some() => true,
-            // A cancelled run's held updates never get a task (Server #2063).
-            Some(_) => !Self::updates_held(&mut **tx, &run_id).await?,
-            None => false,
+            other => other.is_some(),
         })
     }
 

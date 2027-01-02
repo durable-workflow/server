@@ -114,16 +114,11 @@ store_methods! {
     /// delivery, which wakes the run (Server #2306).
     async fn next_message(tx: &mut Transaction<'_, DB>, run_id: &str, after_turn: bool) -> Result<Option<Message>> {
         let messages = Self::waiting_messages(tx, run_id).await?;
-        let (mut takes, mut held) = (None, None);
+        let mut takes = None;
         for message in messages {
             let due = match &message.kind {
                 Kind::Update { applied: true } => !after_turn,
-                Kind::Update { applied: false } => {
-                    if held.is_none() {
-                        held = Some(Self::updates_held(tx, run_id).await?);
-                    }
-                    held == Some(false)
-                }
+                Kind::Update { applied: false } => true,
                 Kind::Signal { wait_id } => {
                     if takes.is_none() {
                         takes = Some(Self::takes(tx, run_id, None).await?);
@@ -203,16 +198,12 @@ store_methods! {
             return Ok(Vec::new());
         }
         let workflow_type = DB::string(run, "workflow_type")?;
-        let held = messages.iter().any(|message| matches!(message.kind, Kind::Update { applied: false, .. }))
-            && Self::updates_held(tx, &run_id).await?;
         let task_id = DB::string(task, "id")?;
         let (mut takes, mut limit, mut step) = (None, None, None);
         let (mut events, mut position) = (Vec::new(), None);
         for message in messages {
-            match &message.kind {
-                Kind::Update { applied: true, .. } => continue,
-                Kind::Update { .. } if held => continue,
-                _ => {}
+            if matches!(message.kind, Kind::Update { applied: true }) {
+                continue;
             }
             if limit.is_none() {
                 limit = Some(Self::due_timers(tx, &run_id, now()).await?.first().map(|timer| DB::instant(timer, "fire_at")).transpose()?);

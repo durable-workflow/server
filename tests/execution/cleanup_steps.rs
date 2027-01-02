@@ -233,10 +233,10 @@ async fn the_deadline_ends_whatever_a_cleanup_left_open() {
     database.remove().await;
 }
 
-// Nobody handles an update that arrives during the cleanup. Its caller gets an
-// answer when the run closes, also one that waits for the result.
+// The cleanup gets an update that arrives, and the caller gets its result. If
+// the cleanup runs out of time first, the caller learns that.
 #[tokio::test]
-async fn an_update_during_the_cleanup_is_answered_when_the_run_closes() {
+async fn the_caller_of_an_update_during_the_cleanup_gets_an_answer() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -246,7 +246,7 @@ async fn an_update_during_the_cleanup_is_answered_when_the_run_closes() {
             "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}],
                 "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[]}]}}}), PROTOCOL).await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
-    for (over, reason) in [(false, "cancelled"), (true, "cleanup_timed_out")] {
+    for over in [false, true] {
         let workflow = format!("update-{over}");
         let (run, task) = cleaning(&app, &database, &workflow).await;
         completes(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await;
@@ -263,13 +263,19 @@ async fn an_update_during_the_cleanup_is_answered_when_the_run_closes() {
             database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
                 run.as_str().unwrap()))).await;
         } else {
-            signals(&app, &workflow).await;
-            closes_cancelled(&app, &next(&app, false).await).await;
+            let task = next(&app, false).await;
+            let applied = payloads(&task["history_events"], "UpdateApplied");
+            completes(&app, &task, json!([{"type":"complete_update","update_id":applied[0]["update_id"],"result":envelope(Payload::Null)},
+                {"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
         }
         assert_eq!(closed(&app, &workflow).await["status"], "cancelled", "{workflow}");
         let (_, answer) = tokio::time::timeout(std::time::Duration::from_secs(5), caller).await.unwrap().unwrap();
-        assert_eq!((&answer["update_status"], &answer["failure_message"]),
-            (&json!("failed"), &json!(format!("Workflow run closed as {reason} before accepted update set could be applied."))), "{workflow}: {answer}");
+        let expected = if over {
+            (json!("failed"), json!("Workflow run closed as cleanup_timed_out before accepted update set could be applied."))
+        } else {
+            (json!("completed"), Value::Null)
+        };
+        assert_eq!((&answer["update_status"], &answer["failure_message"]), (&expected.0, &expected.1), "{workflow}: {answer}");
     }
     runtime.close().await;
     database.remove().await;

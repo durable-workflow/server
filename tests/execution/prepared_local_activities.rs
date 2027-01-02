@@ -393,7 +393,7 @@ async fn recover(app: &Router, task: &Value, sequence: i64, descriptor: Value) -
 }
 
 /// The claim and attempt leases lapse, as when the worker that held them died.
-async fn lose(database: &TestDatabase, task: &Value, attempt: &Value) {
+pub(super) async fn lose(database: &TestDatabase, task: &Value, attempt: &Value) {
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
         task["task_id"].as_str().unwrap()))).await;
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_attempts SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
