@@ -6,7 +6,8 @@
 //!
 //! - The worker itself sends the request. With its current registration token
 //!   it's plainly there, however old its last heartbeat is, so the request
-//!   counts as one (`Store::hear`). The lease alone decides about a result.
+//!   counts as one (`Store::hears_again`). So a worker that only renews its
+//!   tasks keeps them. The lease alone decides about a result.
 //! - The Server couldn't hear anybody, because the database, the network or the
 //!   Server itself was away. Then every worker looks silent, and the first one
 //!   back would take the others' leases. Silence counts again once the workers

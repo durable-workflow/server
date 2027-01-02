@@ -352,3 +352,33 @@ async fn a_running_activity_keeps_its_session() {
     assert_eq!(poll(&app, worker, "activity").await["worker_session"]["session_id"], "next");
     assert_eq!(renew(&app, worker, "busy").await.1, "session_not_active");
 }
+
+/// A worker that stops sends no heartbeat any more, but it finishes its
+/// activity. As long as it renews the session, nobody else gets that one.
+#[tokio::test]
+async fn a_worker_that_only_renews_its_session_keeps_it() {
+    if !server_windows("worker_session_ends::a_worker_that_only_renews_its_session_keeps_it") {
+        return;
+    }
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "stops", 1).await;
+    register(&app, "other", 1).await;
+    let session = json!({"session_id":"mine","lease_seconds":20});
+    start(&app, "long").await;
+    let task = poll(&app, "stops", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([bound(session.clone()), bound(session)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let running = poll(&app, "stops", "activity").await;
+    assert_eq!(running["worker_session"]["lease_owner"], "stops", "{running}");
+    let mut silence = 10;
+    for _ in 0..5 {
+        let heard = (chrono::Utc::now() - chrono::Duration::seconds(silence)).format("%Y-%m-%d %H:%M:%S").to_string();
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET last_heartbeat_at='{heard}' WHERE worker_id='stops'"))).await;
+        assert!(poll(&app, "other", "activity").await.is_null(), "after {silence} seconds");
+        assert_eq!(renew(&app, "stops", "mine").await, (StatusCode::OK, Value::Null), "after {silence} seconds");
+        let sql = format!("SELECT worker_id,worker_id FROM workflow_worker_registrations WHERE worker_id='stops' AND last_heartbeat_at>'{heard}'");
+        silence = if text_rows(&database, &sql, &sql, &sql).await.is_empty() { silence + 10 } else { 10 };
+    }
+    complete(&app, &running).await;
+}

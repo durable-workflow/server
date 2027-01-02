@@ -273,8 +273,9 @@ store_methods! {
             return Ok(Some(STALE));
         }
         // A page of history is read in a transaction that can't write.
-        if tx.writes() && !owner_fresh::<DB>(Some(&row), self.worker_stale_after_seconds)? {
-            self.hear(tx, namespace, owner, DB::optional_instant(&row, "last_heartbeat_at")?, now()).await?;
+        let last = DB::optional_instant(&row, "last_heartbeat_at")?;
+        if tx.writes() && self.hears_again(last) {
+            self.hear(tx, namespace, owner, last, now()).await?;
         }
         Ok(None)
     }

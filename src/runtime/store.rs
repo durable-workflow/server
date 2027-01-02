@@ -6811,6 +6811,14 @@ where
         }
     }
 
+    /// Whether a worker last heard at `last` is heard again by a request about its
+    /// work (`worker_silence`): after half of the time that makes it count as
+    /// gone. A worker renews its tasks more often than that, so it never looks
+    /// gone while it does. One that sends its heartbeats causes no write here.
+    pub(super) fn hears_again(&self, last: Option<DateTime<Utc>>) -> bool {
+        last.is_none_or(|last| last < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1)) / 2)
+    }
+
     /// Counts a request that carried `worker_id`'s current registration token
     /// as a heartbeat. The caller has checked the token in this transaction.
     pub(super) async fn hear(&self, tx: &mut Transaction<'_, DB>, namespace: &str, worker_id: &str,
