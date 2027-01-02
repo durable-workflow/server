@@ -32,6 +32,7 @@ pub(super) struct Meter {
     /// The fields of PHP's refused completion response.
     refusal: Value,
     tripped: bool,
+    ends_run: bool,
 }
 
 impl Meter {
@@ -43,11 +44,22 @@ impl Meter {
                 "recorded": false, "run_id": null, "run_status": null, "created_task_ids": [],
                 "reason": "history_transaction_limit_exceeded"}),
             tripped: false,
+            ends_run: false,
         }
+    }
+
+    /// The worker ends the run. From here on only the end itself counts, and
+    /// not what it closes or gives to the next run: the worker couldn't send
+    /// less of that, so a refusal would leave the run standing still.
+    pub(super) fn ends_run(&mut self) {
+        self.ends_run = true;
     }
 
     /// One history event about to be stored.
     pub(super) fn charge_event(&mut self, event_type: &str, payload: &Value) -> Result<(), RuntimeError> {
+        if self.ends_run && !matches!(event_type, "WorkflowCompleted" | "WorkflowFailed" | "WorkflowContinuedAsNew") {
+            return Ok(());
+        }
         self.charge(0, 1)?;
         self.charge(1, event_type.len().saturating_add(json_len(payload)))?;
         self.charge(2, 2)

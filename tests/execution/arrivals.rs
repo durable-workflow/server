@@ -1506,6 +1506,44 @@ async fn a_signal_that_no_task_took_goes_to_the_next_run() {
     }
 }
 
+// The worker can't make the end of its run smaller, so what the Server writes
+// for the messages that are left doesn't count towards a completion's limit.
+#[tokio::test]
+async fn a_run_ends_with_more_signals_than_one_completion_may_write_events() {
+    let limited = |lab: &Lab| router(lab.runtime.clone().with_structural_limits(durable_workflow_server::runtime::StructuralLimits {
+        history_events: Some(2), ..Default::default()
+    }));
+    for ends in [json!({"type": "continue_as_new"}), completes_run(), json!({"type": "fail_workflow", "message": "no"})] {
+        let mut lab = Lab::with(json!([]), json!([{"type": "open_signal_wait", "signal_name": "x"}])).await;
+        for _ in 0..5 {
+            lab.signal("x").await;
+        }
+        let task = lab.claim("w").await;
+        assert_eq!(seen(&task["history_events"]), ["signal x"], "{task}");
+        lab.app = limited(&lab);
+        lab.completes(&task, json!([ends])).await;
+        if ends["type"] == "continue_as_new" {
+            let next = lab.claim("w").await;
+            assert_eq!(signal_ids(&next["history_events"], "SignalReceived").len(), 4, "{next}");
+        } else {
+            let history = lab.history().await;
+            assert_eq!(history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalRejected").count(), 4, "{history}");
+        }
+        lab.close().await;
+    }
+    // The same for signals that the worker has and the workflow didn't take.
+    let mut lab = Lab::with(json!([]), condition(None)).await;
+    for _ in 0..5 {
+        lab.signal("x").await;
+    }
+    let task = lab.claim("w").await;
+    let unread = signal_ids(&task["history_events"], "SignalApplied");
+    lab.app = limited(&lab);
+    lab.completes(&task, continues(unread.clone())).await;
+    assert_eq!(signal_ids(&lab.claim("w").await["history_events"], "SignalReceived"), unread);
+    lab.close().await;
+}
+
 // The time limit passes while the worker still has the task that opened the
 // wait. Its completion ends the wait itself, so the next task is there at once.
 // The same goes for a timer without a delay.

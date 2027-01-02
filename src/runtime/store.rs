@@ -5539,6 +5539,11 @@ where
             if command["type"] != super::local_activities::COMMAND {
                 Self::write_local_activities(&mut tx).await?;
             }
+            if is_terminal(command) {
+                if let Some(meter) = tx.meter.as_mut() {
+                    meter.ends_run();
+                }
+            }
             if command["type"] == "fail_workflow" {
                 // Applied after the loop.
                 continue;
