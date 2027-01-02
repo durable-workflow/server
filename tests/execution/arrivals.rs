@@ -1509,6 +1509,20 @@ async fn a_task_that_the_server_ends_counts() {
     lab.signal("go").await;
     assert_eq!(seen_through(&lab.claim("w").await["history_events"]), [given(&first) + 2]);
     lab.close().await;
+
+    // The same when the next worker recovers the attempt of a lost one, and has
+    // read the signal's arrival since its claim.
+    let (lab, first) = Lab::first(json!(["set"])).await;
+    let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [0]}}));
+    let (_, prepared) = prepared_local_activities::prepare(&lab.app, &first, 1, "one", shape.clone()).await;
+    prepared_local_activities::lose(&lab.database, &first, &prepared["activity_attempt_id"]).await;
+    let next = lab.claim("w").await;
+    lab.signal("go").await;
+    let (status, body) = lab.call(&next, "local-activities/recover",
+        json!({"sequence": 1, "descriptor": shape, "history_through": given(&next) + 1})).await;
+    assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{body}");
+    assert_eq!(seen_through(&lab.claim("w").await["history_events"]), [given(&next) + 1]);
+    lab.close().await;
 }
 
 // A workflow that waits for its signals by name declares none. Two came, and
