@@ -159,7 +159,7 @@ pub(super) struct SignalWrite<'a> {
     pub(super) request_id: Option<&'a str>,
 }
 /// The runtime-owned message-stream delivery signal (`WorkflowStub::MESSAGE_STREAM_RUNTIME_SIGNAL`).
-const MESSAGE_STREAM_SIGNAL: &str = super::message_streams::INTERNAL_SIGNAL;
+pub(super) const MESSAGE_STREAM_SIGNAL: &str = super::message_streams::INTERNAL_SIGNAL;
 // A cancelled run's activity task stays a candidate: an activity abandoned
 // at the run's cooperative close keeps its own lifetime (Server #971). Its
 // eligibility admits only that activity, and such a run normally has no
@@ -7508,30 +7508,35 @@ where
                 .map(|record| DB::optional_string(&record, "update_name")).transpose()?.flatten(),
             _ => None,
         };
+        Self::snapshot_of(&row, target_name).map(Some)
+    }
+
+    /// The same for a command that has been read, with the name that it's for.
+    pub(super) fn snapshot_of(row: &DB::Row, target_name: Option<String>) -> Result<Value> {
         let time = |field: &str| -> Result<Option<String>> {
-            Ok(DB::optional_instant(&row, field)?.map(|at| at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()))
+            Ok(DB::optional_instant(row, field)?.map(|at| at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()))
         };
-        Ok(Some(super::command_context::snapshot(super::command_context::CommandColumns {
-            id: command_id.to_owned(),
-            sequence: DB::optional_number(&row, "command_sequence")?,
-            message_sequence: DB::optional_number(&row, "message_sequence")?,
-            command_type,
-            target_scope: DB::optional_string(&row, "target_scope")?,
-            requested_run_id: DB::optional_string(&row, "requested_workflow_run_id")?,
-            resolved_run_id: DB::optional_string(&row, "resolved_workflow_run_id")?,
+        Ok(super::command_context::snapshot(super::command_context::CommandColumns {
+            id: DB::string(row, "id")?,
+            sequence: DB::optional_number(row, "command_sequence")?,
+            message_sequence: DB::optional_number(row, "message_sequence")?,
+            command_type: DB::optional_string(row, "command_type")?,
+            target_scope: DB::optional_string(row, "target_scope")?,
+            requested_run_id: DB::optional_string(row, "requested_workflow_run_id")?,
+            resolved_run_id: DB::optional_string(row, "resolved_workflow_run_id")?,
             target_name,
-            payload_codec: DB::optional_string(&row, "payload_codec")?,
-            payload: DB::optional_string(&row, "payload")?,
-            source: DB::optional_string(&row, "source")?,
-            context: DB::optional_document_row(&row, "context")?.unwrap_or(Value::Null),
-            request_id: DB::optional_string(&row, "request_id")?,
-            status: DB::optional_string(&row, "status")?,
-            outcome: DB::optional_string(&row, "outcome")?,
-            rejection_reason: DB::optional_string(&row, "rejection_reason")?,
+            payload_codec: DB::optional_string(row, "payload_codec")?,
+            payload: DB::optional_string(row, "payload")?,
+            source: DB::optional_string(row, "source")?,
+            context: DB::optional_document_row(row, "context")?.unwrap_or(Value::Null),
+            request_id: DB::optional_string(row, "request_id")?,
+            status: DB::optional_string(row, "status")?,
+            outcome: DB::optional_string(row, "outcome")?,
+            rejection_reason: DB::optional_string(row, "rejection_reason")?,
             accepted_at: time("accepted_at")?,
             applied_at: time("applied_at")?,
             rejected_at: time("rejected_at")?,
-        })))
+        }))
     }
 
     pub(super) fn scheduled_activity_payload(activity: &DB::Row) -> Result<Value> {

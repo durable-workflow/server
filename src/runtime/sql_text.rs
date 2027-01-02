@@ -2,6 +2,7 @@
 //! list has.
 use super::backend::Backend;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, Encode, Type};
 
 #[derive(Clone)]
@@ -9,6 +10,7 @@ enum Bind {
     Text(String),
     Time(DateTime<Utc>),
     Number(i64),
+    Document(Value),
 }
 
 /// A statement built from fixed SQL text, with every value bound and numbered
@@ -52,6 +54,10 @@ impl Sql {
         self.bind(Bind::Number(value))
     }
 
+    pub(super) fn document(&mut self, value: Value) -> &mut Self {
+        self.bind(Bind::Document(value))
+    }
+
     pub(super) fn list(&mut self, values: &[impl AsRef<str>]) -> &mut Self {
         self.push("(");
         for (index, value) in values.iter().enumerate() {
@@ -85,6 +91,7 @@ impl Sql {
                 Bind::Text(text) => query.bind(text),
                 Bind::Time(time) => query.bind(DB::bind_time(time)),
                 Bind::Number(number) => query.bind(number),
+                Bind::Document(value) => query.bind(DB::document(&value)),
             };
         }
         query
