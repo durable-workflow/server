@@ -71,11 +71,16 @@ The workflow sees a message as soon as both are true:
    before the message: its steps, and also the opening of a scope or a delivered
    cancellation.
 2. The workflow goes on because of something behind `seen_through`. That's the end
-   of a step that came from outside, or another message. In a run's first task,
-   it's the start of the run: the workflow first runs up to its first wait.
+   of a step that came from outside, another message, or the start of the run.
 
-At a wait that is still open, it sees all messages that are left. Handlers run
-in the order of the messages, before the workflow goes on.
+So a message that came before the run's first task is there from the workflow's
+first line on, for a handler as well as for code that reads its messages. For
+example, a run is signalled before a worker picks it up, and its workflow records
+a side effect and then starts a timer: the signal is there before the side effect.
+A handler that the code registers runs as soon as it's registered.
+
+At a wait that is still open, the workflow sees all messages that are left.
+Handlers run in the order of the messages, before the workflow goes on.
 
 Some ends stand behind `seen_through` although the code had already gone on from
 them, because the worker recorded them only with its completion: a condition
