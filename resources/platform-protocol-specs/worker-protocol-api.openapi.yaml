@@ -5068,8 +5068,11 @@ components:
                   wait has taken it. The next run gets these signals, together
                   with those that no task has applied, in the order in which
                   they arrived. A signal that isn't named here is lost if a
-                  task has applied it. The ID of anything but such a signal of
-                  this run is refused with 422 invalid_unread_signals. The list
+                  task has applied it. The messages of a stream come as signals
+                  named __durable_workflow_message_stream, and move by the
+                  stream's cursor: the worker must not name them. The ID of one
+                  of them, or of anything but a signal of this run that no wait
+                  has taken, is refused with 422 invalid_unread_signals. The list
                   has no limit of its own.
         - if:
             properties:

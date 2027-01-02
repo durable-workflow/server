@@ -55,6 +55,9 @@ that the worker names in `unread_signals` of `continue_as_new`. `SignalApplied`
 only says that the worker has the signal. The worker names every one that no
 handler has started for and no wait has taken, because nothing else can tell the
 Server ([Server #2429](https://github.com/durable-workflow/server/issues/2429)).
+It must not name the signals called `__durable_workflow_message_stream`: the
+messages of a stream move by the stream's cursor, and the Server refuses the
+completion with `422 invalid_unread_signals`, each time it is sent.
 A moved signal keeps its `signal_id`, its request ID and the time when it was
 accepted, and can move again. Any other end of the run
 rejects such a signal: history then has a `SignalRejected` with the reason

@@ -774,6 +774,11 @@ async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
     lab.append(1..3).await;
     let task = lab.claim("w").await;
     lab.append(3..4).await;
+    // They move with the stream, so the worker can't name their signals.
+    let signals = signal_ids(&task["history_events"], "SignalApplied");
+    assert!(!signals.is_empty(), "{task}");
+    let (status, body) = lab.call(&task, "complete", json!({"commands": continues(signals)})).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_unread_signals")), "{body}");
     let (status, body) = lab.call(&task, "complete", json!({"commands": [{"type": "continue_as_new", "arguments": envelope(Payload::Array(vec![]))}],
         "message_stream_cursors": [{"stream_name": "inbox", "through_position": 1}]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
