@@ -281,6 +281,8 @@ pub(super) enum QueryAttempt {
     Unroutable { run_id: String, route: super::query_route::QueryRoute },
     /// The Server processes together hold `MAX_ENTRIES` open queries.
     Full { run_id: String, queue: String },
+    /// The workflow has continued as new since its run was read.
+    Continued,
 }
 
 /// A caller's one wait, for a worker, a place and the answer.
@@ -741,6 +743,7 @@ where
                 .await?
             {
                 QueryAttempt::Answered(answer) => return Ok(answer),
+                QueryAttempt::Continued => {}
                 QueryAttempt::Unroutable { run_id, route } => {
                     wait.place = None;
                     let now = tokio::time::Instant::now();
@@ -818,8 +821,10 @@ where
         // The run read again under the transaction is the one admitted.
         let run = Self::query(lookup)
             .bind(workflow_id).bind(selected_run).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
-            .filter(|row| DB::string(row, "id").ok().as_deref() == Some(run_id.as_str()))
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
+        if DB::string(&run, "id")? != run_id {
+            return Ok(QueryAttempt::Continued);
+        }
         let status = DB::string(&run, "status")?;
         // `enqueue`: a workflow task leased now fixes the query's history
         // cutoff at the run's current sequence. Without one, the claim reads

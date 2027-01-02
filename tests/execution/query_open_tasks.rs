@@ -267,3 +267,36 @@ async fn a_query_shows_a_signals_late_sequence_only_when_its_cutoff_holds_the_ap
     runtime.close().await;
     database.remove().await;
 }
+
+/// A query reads its run before it waits for the transition lock. A workflow
+/// that continues as new meanwhile is still there, and its next run answers.
+#[tokio::test]
+async fn a_query_finds_the_run_that_follows() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_query_worker(&app, "w").await;
+    let first = start(&app, "goes-on").await;
+    let task = poll(&app, "w", "workflow").await;
+    let lock = read_snapshots::hold_transition_lock(&database).await;
+    let continues = {
+        let app = app.clone();
+        tokio::spawn(async move { finish_task(&app, &task, json!([{"type":"continue_as_new"}])).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let query = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            request(&app, "POST", "/api/workflows/goes-on/query/state", json!({"input":envelope(Payload::Array(vec![]))})).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    lock.release().await;
+    let (status, body) = continues.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let claim = admitted_poll(&app, "w", 1).await;
+    assert_eq!(claim["poll_status"], "leased", "{claim}");
+    answer(&app, &claim["task"], 7).await;
+    let (status, body) = query.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["run_id"], first["run_id"], "{body}");
+}
