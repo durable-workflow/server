@@ -113,6 +113,12 @@ the sequence of the last event that the code was given before this request. `422
 invalid_history_through` says that it lies before the event the task was handed
 out with, or after the run's last one.
 
+An SDK in which every wait leaves its own record in history needs neither field.
+The record of the next wait then stands between what the workflow read and a
+message that arrived later, and the first point alone decides. Go is such an SDK: a
+future that lost its `Select` can't be awaited any more. SDKs in which a step can
+be started first and awaited later need both fields.
+
 An update that is applied and has no `UpdateCompleted` is open, and the worker
 runs its handler and answers it:
 
