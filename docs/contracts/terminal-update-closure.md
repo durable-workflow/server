@@ -42,11 +42,8 @@ WorkflowCancelled. An authored completion or failure retains cancellation
 precedence and supplies the original terminal task snapshot. Maintenance expiry
 uses the original cleanup deadline and does not invent a task snapshot.
 
-Accepted updates remain pending during cleanup and close only with their
-original run. An update that arrived before the workflow's first turn after the
-request is applied and answered in that turn, beside the cancellation. No later
-turn applies one (Server #2063), and the Server closes the workflow tasks that
-were made for them, so that the workflow, its signals and its queries go on. The
+Updates are applied and answered during cleanup as before it (Server #2390).
+One that's still unanswered closes with its original run. The
 root request, delivery identity and deadline cannot be replaced
 by a duplicate request. Failure to record an update outcome rolls back the root
 closure, update, leases, failures, history, cursor and summary together. After a

@@ -868,8 +868,8 @@ once with the cancellation. The worker drops the task and reports no failure
 for it. A worker whose task carried the request can write such a step also
 before the delivery, for example inside a shielded scope.
 `complete_update` and `fail_update` stay allowed: a task answers every update it
-applied, also beside a cancellation. An update that arrives after the workflow
-was given its cancellation isn't delivered any more and closes with the run.
+applied, also beside a cancellation. An update that arrives during the cleanup gets a
+task like any other.
 A scope that opens before the delivery takes the run's request at once unless
 it is shielded, so the workflow sees the cancellation at the first wait inside
 the scope. A scope that the cleanup opens starts open.

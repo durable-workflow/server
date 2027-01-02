@@ -230,9 +230,8 @@ starts.
   workflow follows its `parent_close_policy`. Without one it goes on.
 - **`continue_as_new` ends the cleanup.** The run closes as `cancelled` and no
   new run starts.
-- **An update that arrives during the cleanup isn't handled.** It closes with
-  the run. To let somebody decide something during the cleanup, wait for a
-  signal.
+- **Signals and updates still arrive during the cleanup.** So the cleanup can
+  wait for somebody's decision.
 
 ## Activities
 
