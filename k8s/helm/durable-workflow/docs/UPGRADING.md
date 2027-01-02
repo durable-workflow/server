@@ -66,6 +66,15 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.33.0 / Server 3.85.0 (native)
+
+Chart 6.33.0 selects [native Server 3.85.0](../../../../docs/releases/3.85.0.md). The
+chart's values are unchanged, but **the database schema changes, and only a backup leads
+back.** The Server upgrades the database at its start. For a backup and an upgrade before the
+new pods start, see [Native schema upgrades](../README.md#native-schema-upgrades). Update your
+workers together with the Server, and `dw` to 2.51.0. From a chart before 6.30.0, see
+[Upgrading the Server](../../../../docs/upgrading.md) for the versions to start in between.
+
 ### Chart 6.32.0 / Server 3.84.0 (native)
 
 Chart 6.32.0 selects [native Server 3.84.0](../../../../docs/releases/3.84.0.md). The
