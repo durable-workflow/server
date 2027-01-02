@@ -88,6 +88,17 @@ def _docker_rm(containers: list[str], network: str | None) -> None:
         subprocess.run(["docker", "network", "rm", "--", network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30)
 
 
+def _keep_logs(containers: list[str]) -> None:
+    """Keeps what each Server and the database wrote: an answer like
+    `503 storage_unavailable` doesn't say what the database said, the log does."""
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    for name in containers:
+        logs = subprocess.run(["docker", "logs", "--timestamps", "--", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=60)
+        # MySQL prints the root password that it made for this run.
+        kept = [line for line in logs.stdout.splitlines(keepends=True) if b"PASSWORD" not in line]
+        (OUTPUT_ROOT / f"{name}.log").write_bytes(b"".join(kept))
+
+
 def _wait_ready(url: str, timeout_seconds: float = 90.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
@@ -301,7 +312,10 @@ def run_backend_soak(
         report["exit_code"] = proc.returncode
         return report
     finally:
-        _docker_rm(created, network)
+        try:
+            _keep_logs(created)
+        finally:
+            _docker_rm(created, network)
 
 
 def _format_backend_row(res: dict[str, Any]) -> str:
