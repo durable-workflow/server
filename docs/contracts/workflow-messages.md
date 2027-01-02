@@ -78,18 +78,27 @@ At a wait that is still open, it sees all messages that are left. Handlers run
 in the order of the messages, before the workflow goes on.
 
 Some ends stand behind `seen_through` although the code had already gone on from
-them, because the worker recorded them itself: a condition that came true, a
-condition with a time limit of 0, a local activity, a delivered cancellation,
-and a step that the workflow cancelled. If they stand before the message, they
-don't count for the second point. An end behind the message always counts: the
-task that recorded it had the message already. A condition that came true counts
-as going on from the last message before its `ConditionWaitSatisfied`. For a
-race, the end of the step that won it counts, not `SelectionResolved`.
+them, because the worker recorded them only with its completion: a condition
+that came true, a condition with a time limit of 0, a step that the workflow
+cancelled, and a local activity that no other request named before. If they
+stand before the message, they don't count for the second point.
 
-A worker that reads history again during a task sends `history_through` with its
+Every other end counts, also that of a local activity that was reported, and a
+delivered cancellation. If the code went on from one in the middle of its task,
+`history_through` tells the Server, and `seen_through` includes it. If the worker
+was lost before that, the next task's code still has to go on from it.
+
+An end behind the message always counts: the task that recorded it had the
+message already. A condition that came true counts as going on from the last
+message before its `ConditionWaitSatisfied`. For a race, the end of the step that
+won it counts, not `SelectionResolved`.
+
+A task can give the workflow's code more history than it was handed out with: the
+worker reads history again, or goes on from a local activity that it reported, or
+from a cancellation that it delivered. It then sends `history_through` with its
 completion, with the acknowledgement that the workflow waits, with
 `deliver-cancellation`, or with the outcome or the recovery of a local activity:
-the sequence of the last event that its code was given. `422
+the sequence of the last event that the code was given before this request. `422
 invalid_history_through` says that it lies before the event the task was handed
 out with, or after the run's last one.
 
