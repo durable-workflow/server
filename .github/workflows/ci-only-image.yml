@@ -1,7 +1,7 @@
-name: Candidate of Server 3.86.0
+name: Image of server#2430
 on:
   push:
-    branches: [general/ci-only-rc-386]
+    branches: [general/ci-only-unread]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       # The candidate, without this commit.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
-          ref: ca14efee43029669bd321eefab05f33fcbb68fef
+          ref: 2c92fcaa9697c60449fee094b564652266807a46
           persist-credentials: false
           fetch-depth: 0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
@@ -28,10 +28,10 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             DW_SERVER_VERSION=3.86.0
-          tags: general-srv374-386:rc8
+          tags: general-srv374-unread:a
           labels: |
-            org.opencontainers.image.revision=ca14efee43029669bd321eefab05f33fcbb68fef
-            io.durable-workflow.pulls-since-3.85.0=#2412, #2414, #2417, #2418, #2420, #2421, #2422, #2423, #2405, #2425 and #2432
+            org.opencontainers.image.revision=2c92fcaa9697c60449fee094b564652266807a46
+            io.durable-workflow.pulls-since-3.86.0=#2428 and #2430
       - name: Name the image
         env:
           MANIFEST: ${{ steps.build.outputs.digest }}
