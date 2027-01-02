@@ -61,6 +61,11 @@ ABSENT_WORKER = "soak-absent-worker"
 # it hands the task out, the run waits for the end of the lease.
 WORKFLOW_TASK_SECONDS = 90.0
 
+# Half of the polls that get a task, and half of the completions, have to be
+# answered within this. The median was 0.1 to 0.2 seconds on the release
+# machine, so only a Server that got much slower fails.
+MEDIAN_ANSWER_SECONDS = 1.0
+
 ALL_SHAPES = (
     "fanout",
     "timer-signal",
@@ -398,7 +403,7 @@ class SoakMetrics:
     lock: threading.Lock = field(default_factory=threading.Lock)
     started_by_shape: dict[str, int] = field(default_factory=dict)
     completed_by_shape: dict[str, int] = field(default_factory=dict)
-    first_task_waits: list[float] = field(default_factory=list)
+    answer_times: dict[str, list[float]] = field(default_factory=lambda: {"poll": [], "completion": []})
     worker_rotations: int = 0
     duplicate_probes: int = 0
     conflict_probes: int = 0
@@ -413,6 +418,24 @@ class SoakMetrics:
         with self.lock:
             if not self.in_restart_window:
                 self.unexpected_5xx.append(f"{label}: HTTP {status}: {str(body)[:240]}")
+
+    def record_answer(self, path: str, body: Any, seconds: float) -> None:
+        if path.endswith("/complete"):
+            kind = "completion"
+        elif path.endswith("/poll") and isinstance(body, dict) and body.get("task"):
+            kind = "poll"
+        else:
+            return
+        with self.lock:
+            self.answer_times[kind].append(seconds)
+
+    def slow_answers(self) -> list[str]:
+        medians = {kind: percentile(times, 0.50) for kind, times in self.answer_times.items()}
+        return [
+            f"half of the {kind}s took {median:.2f} s or longer, and {MEDIAN_ANSWER_SECONDS:.2f} s is the limit"
+            for kind, median in medians.items()
+            if median is not None and median > MEDIAN_ANSWER_SECONDS
+        ]
 
     def record_memory_mb(self, container: str, mem_mb: float) -> None:
         with self.lock:
@@ -476,6 +499,8 @@ class ServerClient:
         LAST_REQUEST.began = time.monotonic()
         try:
             status, body = http_json(method, url, self._headers(worker), payload, timeout_seconds=timeout)
+            if status == 200:
+                self.metrics.record_answer(path, body, time.monotonic() - LAST_REQUEST.began)
             if status >= 500:
                 self.metrics.record_5xx(f"{method} {path} ({base_url})", status, body)
             return status, body
@@ -1401,7 +1426,7 @@ class SoakRunner:
                         token_rotated=self._token_rotated(worker_id, token, reg_epoch),
                     )
                 last_hb = time.monotonic()
-            time.sleep(0.08)
+            time.sleep(0.5)
         return True
 
     def _activity_step(self, worker_id: str, rng: _DeterministicRng) -> bool:
@@ -1704,8 +1729,6 @@ class SoakRunner:
                 if sum(1 for e in evs if e.get("event_type") == "ActivityScheduled") >= 2:
                     break
                 time.sleep(0.05)
-            with self.client.metrics.lock:
-                self.client.metrics.first_task_waits.append(time.monotonic() - waiting_since)
             self._call_retry_transient(
                 "POST",
                 f"/api/workflows/{wf_id}/cancel",
@@ -2030,6 +2053,7 @@ class SoakRunner:
             + list(self.client.metrics.unexpected_5xx)
             + list(self.client.metrics.registration_errors)
             + list(self.client.metrics.receipt_violations)
+            + self.client.metrics.slow_answers()
             + starved
             + [self._format_undrained(rec) for rec in pending]
         )
@@ -2055,9 +2079,10 @@ class SoakRunner:
             "audited_runs": audited_runs,
             "started_by_shape": dict(self.client.metrics.started_by_shape),
             "completed_by_shape": dict(self.client.metrics.completed_by_shape),
-            "first_task_p50_seconds": percentile(self.client.metrics.first_task_waits, 0.50),
-            "first_task_p99_seconds": percentile(self.client.metrics.first_task_waits, 0.99),
-            "first_task_max_seconds": percentile(self.client.metrics.first_task_waits, 1.0),
+            "answer_seconds": {
+                kind: {"p50": percentile(times, 0.50), "p99": percentile(times, 0.99)}
+                for kind, times in self.client.metrics.answer_times.items()
+            },
             "peak_server_memory_mb": dict(self.client.metrics.peak_memory_mb),
             "chaos": {
                 "worker_rotations": self.client.metrics.worker_rotations,

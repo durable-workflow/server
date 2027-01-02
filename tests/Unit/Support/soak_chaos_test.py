@@ -557,6 +557,17 @@ class VultrSoakControllerTests(unittest.TestCase):
                 check=False,
             )
 
+    def test_slow_answers_fail_the_run(self) -> None:
+        metrics = SOAK.SoakMetrics()
+        poll, complete = "/api/worker/workflow-tasks/poll", "/api/worker/activity-tasks/t/complete"
+        for seconds in (0.1, 0.2, 9.0):
+            metrics.record_answer(complete, {"recorded": True}, seconds)
+            metrics.record_answer(poll, {"task": None}, 5.0)
+        self.assertEqual(metrics.slow_answers(), [], "a few slow ones and empty polls don't count")
+        for seconds in (0.1, 1.2, 1.3):
+            metrics.record_answer(poll, {"task": {"task_id": "t"}}, seconds)
+        self.assertEqual(metrics.slow_answers(), ["half of the polls took 1.20 s or longer, and 1.00 s is the limit"])
+
     def test_locked_images_and_markdown_summary(self) -> None:
         locked = REMOTE.load_locked_images()
         self.assertIn("postgres", locked)
@@ -572,9 +583,7 @@ class VultrSoakControllerTests(unittest.TestCase):
                     "workflows_started": 50,
                     "workflows_completed": 50,
                     "audited_runs": 72,
-                    "first_task_p50_seconds": 0.4,
-                    "first_task_p99_seconds": 1.1,
-                    "first_task_max_seconds": 1.8,
+                    "answer_seconds": {"poll": {"p50": 0.1, "p99": 0.42}, "completion": {"p50": 0.12, "p99": 0.5}},
                     "peak_server_memory_mb": {"a": 48.2, "b": 44.1},
                     "chaos": {"server_restarts": 4, "worker_rotations": 20, "duplicate_probes": 60, "conflict_probes": 12},
                     "violation_count": 0,
@@ -583,7 +592,7 @@ class VultrSoakControllerTests(unittest.TestCase):
             ],
             {"server_target": "abc", "plan": "vhp-4c-8gb-amd", "region": "ewr", "duration_seconds": 180, "drain_seconds": 90, "concurrency": 4},
         )
-        self.assertIn("| pgsql | 2 | PASS | 50 / 50 | 72 |", md)
+        self.assertIn("| pgsql | 2 | PASS | 50 / 50 | 72 | 0.10 / 0.42 | 0.12 / 0.50 |", md)
         self.assertIn("48.2", md)
 
     def test_dry_run_succeeds_and_verifies_cleanup(self) -> None:
