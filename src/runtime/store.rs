@@ -3928,8 +3928,10 @@ where
             let leased_at = now();
             #[cfg(test)]
             let leased_at = self.test_claim_at.unwrap_or_else(now);
-            // The run's history says what came before this lease, and what after.
+            // What the run has recorded came before this lease. Whatever comes
+            // after it is later, also if a Server with a slower clock records it.
             let begins = Self::event_time(tx, &run_id, leased_at).await?;
+            tx.event_times.insert(run_id.clone(), begins + chrono::Duration::milliseconds(1));
             let expires = if kind == "activity" {
                 self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), begins, now())?
             } else {
