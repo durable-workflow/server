@@ -546,14 +546,18 @@ async fn a_handed_over_child_failure_is_final_once_its_attempts_are_spent() {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        let chain = chain(&app, &database, "spent-parent", child_with("request_cancellation", Some(2)), hops).await;
-        for _ in 0..2 {
+        let chain = chain(&app, &database, "spent-parent", child_with("request_cancellation", Some(3)), hops).await;
+        for attempt in 1..=3 {
             let child_task = poll(&app, "child-worker", "workflow").await;
-            assert_eq!(child_task["workflow_type"], "child", "{child_task}");
+            assert_eq!(child_task["workflow_type"], "child", "attempt {attempt}: {child_task}");
+            if attempt == 2 {
+                // By its clock, a slower Server started it before the first one.
+                database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_links SET created_at='2026-01-01 00:00:00' WHERE child_workflow_run_id='{}'", s(&child_task["run_id"])))).await;
+            }
             let (status, body) = finish_task(&app, &child_task, fail()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
         }
-        assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_runs WHERE workflow_instance_id='{}'", chain.child)).await, 2);
+        assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_runs WHERE workflow_instance_id='{}'", chain.child)).await, 3);
         assert_eq!(current(&app, &chain.child).await["status"], "failed");
         assert!(poll(&app, "child-worker", "workflow").await.is_null());
         // Nothing is left open for the chain to close.

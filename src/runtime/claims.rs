@@ -27,6 +27,14 @@ pub(super) fn known_history(payload: &Value) -> i64 {
     payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(0)
 }
 
+/// Which of a run's claims came later: the one that knows more of the history.
+/// A Server whose clock is behind hands out several tasks at the time of the
+/// run's last event, and another Server can have made them. So neither their
+/// times nor their IDs tell.
+pub(super) fn order_of_claims(payload: Option<&Value>) -> i64 {
+    payload.and_then(|payload| payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64()).unwrap_or(i64::MAX)
+}
+
 /// On the run and on each application: the last history event that the workflow
 /// knew when its last task left the run waiting. An SDK needs it to place the
 /// message (`docs/contracts/workflow-messages.md`).

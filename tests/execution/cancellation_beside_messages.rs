@@ -357,24 +357,36 @@ async fn a_shielded_signal_wait_of_a_cancelled_run_gets_its_signal_after_an_upda
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
-    start(&app, "shielded").await;
-    let first = parent_turn(&app).await;
-    let scope = ok(&app, &first, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root","shield_parent":true})).await["scope_id"].clone();
-    ok(&app, &first, "complete", json!({"commands":[{"type":"open_signal_wait","signal_name":"go","cancellation_scope_id":scope}]})).await;
-    cancel(&app, "shielded").await;
-    waits(&app, &parent_turn(&app).await).await;
-    send(&app, "shielded", "update").await;
-    send(&app, "shielded", "signal").await;
-    let mut kinds = Vec::new();
-    for _ in 0..4 {
-        let task = parent_turn(&app).await;
-        kinds.push(json!([applied_signal(&task).is_string(), applied_update(&task).is_string(), task["resume_source_kind"]]));
-        if task.is_null() || applied_signal(&task).is_string() {
-            break;
+    for two_servers in [false, true] {
+        let workflow = if two_servers { "shielded-on-two" } else { "shielded" };
+        start(&app, workflow).await;
+        let first = parent_turn(&app).await;
+        let scope = ok(&app, &first, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root","shield_parent":true})).await["scope_id"].clone();
+        // Without a scope of its own, history doesn't tell that the wait is shielded.
+        let mut wait = json!({"type":"open_signal_wait","signal_name":"go"});
+        if !two_servers {
+            wait["cancellation_scope_id"] = scope;
         }
-        waits(&app, &task).await;
+        ok(&app, &first, "complete", json!({"commands":[wait]})).await;
+        cancel(&app, workflow).await;
+        waits(&app, &parent_turn(&app).await).await;
+        if two_servers {
+            two_clocks::from_two_servers(&database, &first).await;
+        } else {
+            send(&app, workflow, "update").await;
+        }
+        send(&app, workflow, "signal").await;
+        let mut kinds = Vec::new();
+        for _ in 0..4 {
+            let task = parent_turn(&app).await;
+            kinds.push(json!([applied_signal(&task).is_string(), applied_update(&task).is_string(), task["resume_source_kind"]]));
+            if task.is_null() || applied_signal(&task).is_string() {
+                break;
+            }
+            waits(&app, &task).await;
+        }
+        assert!(kinds.last().unwrap()[0] == true, "the signal reaches the wait of {workflow}: {kinds:?}");
     }
-    assert!(kinds.last().unwrap()[0] == true, "the signal reaches the wait: {kinds:?}");
     runtime.close().await;
     database.remove().await;
 }

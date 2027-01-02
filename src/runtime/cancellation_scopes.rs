@@ -2654,7 +2654,12 @@ store_methods! {
     async fn assert_scope_ready(tx: &mut Transaction<'_, DB>, events: &[Event], scopes: &[Scope], facts: &RunFacts, context: &Value,
         preparation: &Event) -> Result<()>
     {
-        let over = now() >= wait_end(events, facts, preparation);
+        // Once a Server has left the task for the end of the wait, the wait is over
+        // for the others too, whatever their clocks say: no second task comes.
+        let children = |members: &Value| members["child_members"].as_array().is_some_and(|children| !children.is_empty());
+        let over = now() >= wait_end(events, facts, preparation)
+            || (children(&preparation.payload) || preparation.payload["descendant_members"].as_array().into_iter().flatten().any(children))
+                && Self::left_for(tx, &facts.id, &preparation.id).await?;
         for member in preparation.payload["activity_members"].as_array().into_iter().flatten() {
             Self::activity_ready(tx, events, facts, context, member["sequence"].as_i64().unwrap_or_default()).await?;
         }
@@ -3440,6 +3445,19 @@ store_methods! {
         Ok(true)
     }
 
+    /// Whether the end of this preparation's wait has left its workflow task.
+    async fn left_for(tx: &mut Transaction<'_, DB>, run_id: &str, preparation: &str) -> Result<bool> {
+        for task in Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow'")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null);
+            if payload["resume_source_kind"] == CLEANUP_ENDED_RESUME && payload["resume_source_id"] == preparation {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Server #1991, #2054: a scope's delivery waits for its steps to stop
     /// only until `wait_end`. While the run waits with no
     /// workflow task open, one workflow task is left for the first such
@@ -3490,13 +3508,8 @@ store_methods! {
             return Ok((false, later));
         };
         // One task per preparation, whichever path leaves it.
-        for task in Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow'")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
-            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null);
-            if payload["resume_source_kind"] == CLEANUP_ENDED_RESUME && payload["resume_source_id"] == preparation.as_str() {
-                return Ok((false, later));
-            }
+        if Self::left_for(tx, run_id, &preparation).await? {
+            return Ok((false, later));
         }
         Self::create_task_dispatched(tx, run_id, &DB::string(&run, "queue")?, "workflow", json!({
             "resume_source_kind": CLEANUP_ENDED_RESUME, "resume_source_id": preparation, "scope_id": scope_id}), false).await?;
