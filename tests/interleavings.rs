@@ -8,6 +8,9 @@
 //! - `DW_EXPLORER_TIER=deep` runs the deep tier; `DW_EXPLORER_SCENARIO`
 //!   picks scenarios (comma-separated), and `DW_EXPLORER_SHARD` the ones
 //!   this job runs of those; `DW_EXPLORER_SEED` changes the walk seeds.
+//! - `DW_EXPLORER_CLOCKS=3000` explores two Servers on one database. The one
+//!   that hands out tasks has a clock that is so many milliseconds ahead of
+//!   the one that gets everything else.
 //! - `DW_EXPLORER_STATES`, `DW_EXPLORER_WALKS` and `DW_EXPLORER_SCALE`
 //!   (percent) change the budgets; `DW_EXPLORER_SKIP` turns invariants off
 //!   by name, to look past a known finding.

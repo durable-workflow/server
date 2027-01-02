@@ -2419,8 +2419,11 @@ impl World {
             }
         }
         // The worker takes every task here, so a run closed by the end of its
-        // cleanup time means that a wake-up was lost.
-        if self.history.iter().any(|event| event["event_type"] == "WorkflowCancelled" && event["payload"]["cancellation_cleanup"]["outcome"] == "deadline_expired") {
+        // cleanup time means that a wake-up was lost. With two clocks, a step of
+        // the clock can also go past that end.
+        let timed_out = self.history.iter().any(|event| event["event_type"] == "WorkflowCancelled" && event["payload"]["cancellation_cleanup"]["outcome"] == "deadline_expired");
+        let late = timed_out && harness::clocks_apart_ms() != 0;
+        if timed_out && !late {
             return Err(fail("cleanup-runs", "the cleanup time ended although the worker took every task"));
         }
         if self.scenario.admits {
@@ -2431,7 +2434,7 @@ impl World {
         // (Server #2233).
         let has = |kind: &str| self.history.iter().any(|event| event["event_type"] == kind);
         let given = has("CooperativeCancellationDelivered") || has("CancellationScopeDelivered");
-        if has("CooperativeCancellationRequested") && !given && !skipped("own-end-counts") {
+        if has("CooperativeCancellationRequested") && !given && !late && !skipped("own-end-counts") {
             // An update that comes after the end is recorded behind it.
             let end = self.history.iter().find(|event| matches!(event["event_type"].as_str(),
                 Some("WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled"))).unwrap_or(&Value::Null);

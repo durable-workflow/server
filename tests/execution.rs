@@ -32,6 +32,9 @@ const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 mod one_cancel;
 #[path = "execution/event_times.rs"]
 mod event_times;
+#[cfg(debug_assertions)]
+#[path = "execution/two_clocks.rs"]
+mod two_clocks;
 #[path = "execution/late_cancellations.rs"]
 mod late_cancellations;
 #[path = "execution/long_histories.rs"]

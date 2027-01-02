@@ -125,6 +125,18 @@ pub(crate) struct Server {
     pub(crate) heartbeat: Option<Value>,
     /// The longest exchange, in real time.
     pub(crate) slowest: (std::time::Duration, String),
+    /// Two Servers on one database: the one that hands out tasks and does the
+    /// maintenance has a clock that is this far ahead of the one that gets
+    /// everything else.
+    hands_out_ahead_ms: i64,
+}
+
+/// How far apart the clocks of two Servers are (`DW_EXPLORER_CLOCKS`, in
+/// milliseconds). 0 is one Server. There's no other direction: a slower Server
+/// hands a task out only after that time, and the model expects it at once.
+pub(crate) fn clocks_apart_ms() -> i64 {
+    std::env::var("DW_EXPLORER_CLOCKS").ok().filter(|ms| !ms.trim().is_empty())
+        .map_or(0, |ms| ms.trim().parse::<u32>().expect("DW_EXPLORER_CLOCKS: milliseconds").into())
 }
 
 impl Server {
@@ -145,6 +157,7 @@ impl Server {
             server_error: None,
             heartbeat: None,
             slowest: Default::default(),
+            hands_out_ahead_ms: clocks_apart_ms(),
         }
     }
 
@@ -159,7 +172,10 @@ impl Server {
     pub(crate) async fn call(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let started = std::time::Instant::now();
         simulation::limit_clock_ms(EXCHANGE_MS);
+        let ahead = if path.ends_with("/poll") { self.hands_out_ahead_ms } else { 0 };
+        simulation::advance_clock_ms(ahead);
         let (status, answer) = exchange(self.router(), method.to_owned(), path.to_owned(), body.clone()).await;
+        simulation::advance_clock_ms(-ahead);
         if started.elapsed() > self.slowest.0 {
             self.slowest = (started.elapsed(), format!("{method} {path}"));
         }
@@ -212,7 +228,10 @@ impl Server {
     }
 
     pub(crate) async fn tick(&mut self) {
-        if let Err(error) = self.runtime.simulation_maintenance_tick().await {
+        simulation::advance_clock_ms(self.hands_out_ahead_ms);
+        let passed = self.runtime.simulation_maintenance_tick().await;
+        simulation::advance_clock_ms(-self.hands_out_ahead_ms);
+        if let Err(error) = passed {
             self.server_error.get_or_insert_with(|| format!("maintenance tick failed: {error:?}"));
         }
     }

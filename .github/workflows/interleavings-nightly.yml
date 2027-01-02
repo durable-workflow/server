@@ -117,10 +117,12 @@ jobs:
             part: all
             scale: 5
             scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
+          # Two Servers, whose clocks are three seconds apart.
           - database: mariadb
             image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
             part: all
             scale: 5
+            clocks: "3000"
             scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
     env:
       RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
@@ -130,6 +132,7 @@ jobs:
       DW_EXPLORER_SCALE: ${{ matrix.scale }}
       DW_EXPLORER_STATES: ${{ matrix.states }}
       DW_EXPLORER_WALKS: ${{ matrix.walks }}
+      DW_EXPLORER_CLOCKS: ${{ matrix.clocks }}
       DW_EXPLORER_SEED: ${{ inputs.seed || github.run_id }}
       DW_EXPLORER_SCENARIO: ${{ inputs.scenario }}
       DW_EXPLORER_SHARD: ${{ matrix.scenarios }}
@@ -214,7 +217,7 @@ jobs:
             database_env=(-e "$DATABASE_ENV")
           fi
           docker run --rm --init --user="$(id -u):$(id -g)" --network="$network" --cpus=2 --memory=6g --memory-swap=6g \
-            -e DW_EXPLORER_TIER -e DW_EXPLORER_SCALE -e DW_EXPLORER_STATES -e DW_EXPLORER_WALKS -e DW_EXPLORER_SEED -e DW_EXPLORER_SCENARIO -e DW_EXPLORER_SHARD "${database_env[@]}" \
+            -e DW_EXPLORER_TIER -e DW_EXPLORER_SCALE -e DW_EXPLORER_STATES -e DW_EXPLORER_WALKS -e DW_EXPLORER_CLOCKS -e DW_EXPLORER_SEED -e DW_EXPLORER_SCENARIO -e DW_EXPLORER_SHARD "${database_env[@]}" \
             -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" -w /source \
             "${NATIVE_RUST_IMAGE}" \
             "/target/$EXPLORER_BINARY" every_scenario_keeps_its_invariants_in_every_explored_ordering --exact --nocapture --test-threads=1 \
