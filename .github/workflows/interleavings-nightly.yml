@@ -54,7 +54,7 @@ jobs:
           - database: sqlite
             part: scope-cancel
             scale: 100
-            scenarios: scope-cancel
+            scenarios: scope-cancel,scope-cancel-child
           - database: sqlite
             part: activity-signal
             scale: 100
@@ -79,6 +79,18 @@ jobs:
             part: scope-policy
             scale: 100
             scenarios: scope-policy,cancel-settle,cancel-before-scope,cancel-named-scope,scope-behind-wait
+          # Every scenario with a cancellation again, with two Servers whose
+          # clocks are three seconds apart.
+          - database: sqlite
+            part: two-clocks-a
+            scale: 100
+            clocks: "3000"
+            scenarios: scope-cancel,scope-cancel-child,scope-policy,cancel-settle,cancel-child-update,signal-after-cancel,cancel-before-scope
+          - database: sqlite
+            part: two-clocks-b
+            scale: 100
+            clocks: "3000"
+            scenarios: repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,time-limit-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,scope-behind-wait
           # Each execution creates and migrates its own database: about
           # 0.85 s on PostgreSQL and 10 s on MySQL, against 0.19 s on SQLite.
           - database: postgres
@@ -100,7 +112,7 @@ jobs:
             part: scope-policy-cancel-settle
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             scale: 25
-            scenarios: scope-policy,cancel-settle,terminate
+            scenarios: scope-policy,cancel-settle,terminate,scope-cancel-child
           - database: postgres
             part: repair
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
@@ -120,14 +132,14 @@ jobs:
             image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             part: all
             scale: 5
-            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,scope-cancel-child,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
           # Two Servers, whose clocks are three seconds apart.
           - database: mariadb
             image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
             part: all
             scale: 5
             clocks: "3000"
-            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,scope-cancel-child,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,cancel-given-up,cancel-lost-worker,cancel-scope-exit,scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,time-limit,unfit-signal,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,update-takes-message,mixed
     env:
       RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
       DATABASE: ${{ matrix.database }}

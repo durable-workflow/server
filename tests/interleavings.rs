@@ -326,20 +326,24 @@ fn a_prefix_that_replays_differently_is_reported() {
 }
 
 /// The nightly run splits the scenarios over jobs: together they run all, and
-/// of a scenario with two jobs, one runs the search and one the walks.
+/// of a scenario with two jobs, one runs the search and one the walks. On
+/// SQLite, those with a cancellation run again with two clocks.
 #[test]
 fn the_nightly_jobs_cover_every_scenario() {
     let workflow = include_str!("../.github/workflows/interleavings-nightly.yml");
     let mut sharded = std::collections::BTreeMap::<&str, Vec<(&str, &str)>>::new();
     // Each job: its database, its scenarios and the half it leaves out.
     let mut jobs: Vec<(&str, &str, [bool; 2])> = Vec::new();
+    let mut database = "";
     for line in workflow.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("- database: ") {
+            database = name;
             jobs.push((name, "", [true; 2]));
         } else if let Some(job) = jobs.last_mut() {
             match line {
                 "states: \"0\"" => job.2[0] = false,
                 "walks: \"0\"" => job.2[1] = false,
+                "clocks: \"3000\"" if database == "sqlite" => job.0 = "sqlite, two clocks",
                 _ => job.1 = line.strip_prefix("scenarios: ").unwrap_or(job.1),
             }
         }
@@ -353,10 +357,12 @@ fn the_nightly_jobs_cover_every_scenario() {
     let mut every: Vec<(&str, &str)> =
         scenarios::SCENARIOS.iter().flat_map(|scenario| [(scenario.name, "search"), (scenario.name, "walks")]).collect();
     every.sort_unstable();
-    for database in ["sqlite", "postgres", "mysql", "mariadb"] {
+    let mut cancelled = every.clone();
+    cancelled.retain(|(name, _)| ["cancel", "scope"].iter().any(|word| name.contains(word)));
+    for database in ["sqlite", "postgres", "mysql", "mariadb", "sqlite, two clocks"] {
         let mut names = sharded.remove(database).unwrap_or_default();
         names.sort_unstable();
-        assert_eq!(names, every, "{database}");
+        assert_eq!(&names, if database.ends_with("two clocks") { &cancelled } else { &every }, "{database}");
     }
 }
 

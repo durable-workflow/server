@@ -158,6 +158,9 @@ until two seconds after it, for that reason. The order in which the step ends
 before that deadline is then missing, so the coverage counts such steps. Give
 the scenario deadlines that lie further apart, so that both orders are explored.
 
+With two clocks, each step first goes to the time at which the deadline has
+passed for the one Server and not for the other. The next step goes past both.
+
 The simulated clock goes on by at most 20 milliseconds during one exchange, so
 a machine that stalls ends no pause and no lease. A finding names its slowest
 exchange in real time.
@@ -197,8 +200,8 @@ search. A test also checks that the nightly jobs together run every scenario.
   execution on a networked backend creates and migrates its own database.
   That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
   0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
-  budget, and MySQL and MariaDB 5% each. The MariaDB job explores two Servers,
-  whose clocks are three seconds apart. Lines about MariaDB in a job's log say
+  budget, and MySQL and MariaDB 5% each. The MariaDB job and two of the SQLite
+  jobs explore two Servers, whose clocks are three seconds apart. Lines about MariaDB in a job's log say
   `mysql`, because both use the same driver. The scenarios are split over parallel jobs so that each
   stays well below the time limit of five hours.
 
