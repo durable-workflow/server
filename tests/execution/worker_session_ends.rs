@@ -308,17 +308,47 @@ async fn retention_deletes_the_sessions_of_a_deleted_run() {
     }
 }
 
-/// An abandoned activity runs on when its workflow has been cancelled.
+/// A failed child's next run may go on with what the failed one has in it.
+#[tokio::test]
+async fn a_retried_child_keeps_its_session() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "worker", 10).await;
+    start(&app, "parent").await;
+    let task = poll(&app, "worker", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"start_child_workflow","workflow_type":"echo",
+        "arguments":envelope(Payload::Array(vec![])),"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = json!({"session_id":"files","allow_reacquire_after_failure":false});
+    step(&app, "worker", &session).await;
+    complete(&app, &poll(&app, "worker", "activity").await).await;
+    let task = poll(&app, "worker", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"fail_workflow","message":"again","exception_type":"Boom","exception_class":"Boom"}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("failed")), "{body}");
+
+    assert_eq!(renew(&app, "worker", "files").await.0, StatusCode::OK, "the next run may need it");
+    step(&app, "worker", &session).await;
+    complete(&app, &poll(&app, "worker", "activity").await).await;
+    end(&app, "worker").await;
+    assert_eq!(renew(&app, "worker", "files").await.1, "session_not_active", "the parent has never used it");
+}
+
+/// An abandoned activity runs on when its workflow has been cancelled. Its
+/// session takes the worker's only place until it ends.
 #[tokio::test]
 async fn a_running_activity_keeps_its_session() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let worker = "cleanup-worker";
-    register(&app, worker, 10).await;
+    register(&app, worker, 1).await;
     let session = json!({"worker_session":{"session_id":"busy"}});
     let cancelled = abandoned_activities::abandon_then_cancel(&app, "abandons", session, false, true).await;
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs WHERE status='cancelled'").await, 1);
     assert_eq!(renew(&app, worker, "busy").await.0, StatusCode::OK);
+    start(&app, "next").await;
+    step(&app, worker, &json!({"session_id":"next"})).await;
+    assert!(poll(&app, worker, "activity").await.is_null(), "the worker has one place");
     complete(&app, &cancelled.abandoned).await;
+    assert_eq!(poll(&app, worker, "activity").await["worker_session"]["session_id"], "next");
     assert_eq!(renew(&app, worker, "busy").await.1, "session_not_active");
 }

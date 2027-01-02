@@ -51,9 +51,8 @@ macro_rules! in_use {
 const SESSION_BY_ID: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 AND session_id=$2";
 const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessions WHERE namespace=$1 AND (status='active' OR (status<>'closed' AND ttl_expires_at<=$2 AND (failure_reason IS NULL OR failure_reason NOT IN ('ttl_expired','workflows_ended')))) ORDER BY id";
 const SESSIONS_LISTED: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 ORDER BY updated_at DESC,session_id ASC";
-/// The sessions that take one of a worker's places. One whose workflows have
-/// all ended takes none, also before its next renewal ends it.
-const HELD_SESSIONS: &str = concat!("SELECT COUNT(*) FROM workflow_worker_sessions s WHERE s.namespace=$1 AND s.lease_owner=$2 AND s.status='active' AND (s.lease_expires_at IS NULL OR s.lease_expires_at>$3) AND s.session_id<>$4 AND (", in_use!(), " OR NOT ", used!(), ")");
+/// The sessions that a worker holds, and whether their workflows have all ended.
+const HELD_SESSIONS: &str = concat!("SELECT s.session_id,CASE WHEN ", used!(), " AND NOT ", in_use!(), " THEN 1 ELSE 0 END AS left_flag FROM workflow_worker_sessions s WHERE s.namespace=$1 AND s.lease_owner=$2 AND s.status='active' AND (s.lease_expires_at IS NULL OR s.lease_expires_at>$3) AND s.session_id<>$4");
 /// Counts the session if workflows have used it and all of them have ended.
 const SESSION_LEFT: &str = concat!("SELECT COUNT(*) FROM workflow_worker_sessions s WHERE s.id=$1 AND ", used!(), " AND NOT ", in_use!());
 /// The session that a run last used under this ID.
@@ -578,7 +577,7 @@ store_methods! {
             (Place::Held, Some(mut session)) => {
                 // An activity claim also respects the session's activity limit.
                 if let Some((task, _)) = activity
-                    && self.running_session_activities(tx, &session, task).await? >= session.max_concurrent_activities.max(1)
+                    && self.running_session_activities(tx, worker_id, &session.session_id, task).await? >= session.max_concurrent_activities.max(1)
                 {
                     return refused("session_activity_limit_exceeded", "Worker session has reached max_concurrent_activities.",
                         self.held_view(tx, Some(&session)).await?);
@@ -674,10 +673,18 @@ store_methods! {
         Ok(())
     }
 
-    /// The worker session limit, not counting this session.
+    /// The worker session limit, not counting this session. One that nothing
+    /// needs any more takes no place, also before its next renewal ends it.
     async fn session_limit(&self, tx: &mut Transaction<'_, DB>, worker_id: &str, limit: i64, session_id: &str) -> Result<Option<Answer>> {
-        let held = Self::scalar(HELD_SESSIONS).bind(self.namespace.as_ref()).bind(worker_id).bind(DB::bind_time(now())).bind(session_id)
-            .fetch_one(&mut **tx).await?;
+        let mut held = 0;
+        for row in Self::query(HELD_SESSIONS).bind(self.namespace.as_ref()).bind(worker_id).bind(DB::bind_time(now())).bind(session_id)
+            .fetch_all(&mut **tx).await?
+        {
+            let left = DB::number(&row, "left_flag")? != 0;
+            if !left || self.running_session_activities(tx, worker_id, &DB::string(&row, "session_id")?, "").await? > 0 {
+                held += 1;
+            }
+        }
         Ok((held >= limit).then(|| failure("worker_session_limit_exceeded", "Worker has reached max_concurrent_worker_sessions.",
             StatusCode::CONFLICT, Map::from_iter([("max_concurrent_worker_sessions".to_owned(), json!(limit))]))))
     }
@@ -712,12 +719,9 @@ store_methods! {
     /// `activeActivityCount`: the owner's running, unexpired attempts of
     /// activities bound to this session, other than one task. An attempt a
     /// replaced registration left behind takes none of the session's slots.
-    async fn running_session_activities(&self, tx: &mut Transaction<'_, DB>, session: &Session, except_task: &str) -> Result<i64> {
-        let Some(owner) = session.lease_owner.as_deref() else {
-            return Ok(0);
-        };
+    async fn running_session_activities(&self, tx: &mut Transaction<'_, DB>, owner: &str, session_id: &str, except_task: &str) -> Result<i64> {
         let running = Self::query(DB::SESSION_RUNNING_ATTEMPTS).bind(self.namespace.as_ref()).bind(DB::bind_time(now())).bind(owner)
-            .bind(session.session_id.as_str()).bind(except_task).fetch_all(&mut **tx).await?;
+            .bind(session_id).bind(except_task).fetch_all(&mut **tx).await?;
         self.current_attempts(tx, owner, &running).await
     }
 
@@ -817,7 +821,7 @@ store_methods! {
         Ok(match (place(&options, held.as_ref(), used, &worker_id), held) {
             (Place::Gone(_), _) => true,
             (Place::Later(..), _) => false,
-            (Place::Held, Some(held)) => self.running_session_activities(tx, &held, task_id).await? < held.max_concurrent_activities.max(1),
+            (Place::Held, Some(held)) => self.running_session_activities(tx, &worker_id, &held.session_id, task_id).await? < held.max_concurrent_activities.max(1),
             _ => self.session_limit(tx, &worker_id, limit, &options.session_id).await?.is_none(),
         })
     }
@@ -1065,7 +1069,7 @@ store_methods! {
     /// for longer than its workflow.
     async fn session_left(&self, tx: &mut Transaction<'_, DB>, session: &Session) -> Result<bool> {
         Ok(Self::scalar(SESSION_LEFT).bind(session.id).fetch_one(&mut **tx).await? > 0
-            && self.running_session_activities(tx, session, "").await? == 0)
+            && self.running_session_activities(tx, session.lease_owner.as_deref().unwrap_or_default(), &session.session_id, "").await? == 0)
     }
 
     /// Why an active session's holder no longer holds it: its registration
@@ -1232,7 +1236,7 @@ store_methods! {
             "lease_expires_at":wire(session.lease_expires_at),"ttl_expires_at":wire(session.ttl_expires_at),"closed_at":wire(session.closed_at),
             "failure_reason":session.failure_reason,"lease_seconds":session.lease_seconds,"ttl_seconds":session.ttl_seconds,
             "max_concurrent_activities":session.max_concurrent_activities,"create_if_missing":session.create_if_missing,
-            "allow_reacquire_after_failure":session.allow_reacquire_after_failure,"active_activity_count":self.running_session_activities(tx, session, "").await?,
+            "allow_reacquire_after_failure":session.allow_reacquire_after_failure,"active_activity_count":self.running_session_activities(tx, session.lease_owner.as_deref().unwrap_or_default(), &session.session_id, "").await?,
             "last_heartbeat_at":wire(session.last_heartbeat_at),"created_at":wire(session.created_at),"updated_at":wire(session.updated_at)}))
     }
 }
