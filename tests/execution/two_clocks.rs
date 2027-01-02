@@ -82,6 +82,22 @@ impl Lab {
     }
 }
 
+/// Makes the run's finished workflow tasks look as if a slower Server had handed
+/// them out, after a faster one had made `older`: they all have the time of the
+/// run's last event then, and the older task has the highest ID.
+pub(super) async fn from_two_servers(database: &TestDatabase, older: &Value) {
+    let older = older["task_id"].as_str().unwrap();
+    let highest = format!("7{}", &older[1..]);
+    let payload = match database {
+        TestDatabase::Postgres { .. } => format!("REPLACE(payload::text,'{older}','{highest}')::json"),
+        _ => format!("REPLACE(payload,'{older}','{highest}')"),
+    };
+    const REST: &str = "workflow_run_id,namespace,task_type,type,status,queue,available_at,leased_at,lease_owner,attempt_count,created_at,updated_at";
+    database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_tasks(id,payload,{REST}) SELECT '{highest}',{payload},{REST} FROM workflow_tasks WHERE id='{older}'"))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET leased_at='2026-01-01 00:00:00' WHERE task_type='workflow' AND status='completed' \
+        AND workflow_run_id IN (SELECT * FROM (SELECT workflow_run_id FROM workflow_tasks WHERE id='{older}') AS run)"))).await;
+}
+
 async fn fails(app: &Router, activity: &Value) {
     let (status, body) = request(app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
         json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
@@ -164,6 +180,36 @@ async fn everything_due(hands_out_ms: i64, answers_ms: i64) {
     assert_eq!(payloads(&history, "UpdateApplied").len(), 1, "{history}");
     let (status, body) = request(&app, "POST", "/api/workflows/update/terminate", json!({})).await;
     assert!(status.is_success(), "{body}");
+
+    // A cancelled scope waits for a child that needs longer for its cleanup than
+    // the scope waits. Then the workflow does its own cleanup, and for that it
+    // needs its cancellation.
+    let run = lab.start("scope").await;
+    let task = lab.handed("workflow").await;
+    let (status, scope) = call(&app, &task, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root"})).await;
+    assert_eq!(status, StatusCode::OK, "{scope}");
+    completes(&app, &task, json!([scope_execution::child(scope["scope_id"].as_str().unwrap(), "wait_cancellation_completed")])).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/scope/cancel", json!({"reason":"stop","cleanup_timeout_seconds":30})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let task = lab.handed("workflow").await;
+    let history = run_history(&app, &json!("scope"), &run).await;
+    let boundary = json!({"scope_id":scope["scope_id"],"request_id":payloads(&history, "CancellationScopeRequested")[0]["request_id"],"sequence":2,"call_kind":"child"});
+    let (status, body) = call(&app, &task, "cancellation-scopes/prepare", boundary.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, &task, "cancellation-scopes/deliver", boundary.clone()).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_child_completion_not_established")), "{body}");
+    let (status, body) = call(&app, &task, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = lab.handed("workflow").await;
+    let (status, body) = call(&app, &task, "cancellation-scopes/deliver", boundary).await;
+    assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
+    completes(&app, &task, json!([clean()])).await;
+    redrive::complete_activity(&app, &lab.handed("activity").await).await;
+    let task = lab.handed("workflow").await;
+    completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+    let history = run_history(&app, &json!("scope"), &run).await;
+    assert_eq!((payloads(&history, "ActivityCompleted").len(), &payloads(&history, "WorkflowCancelled")[0]["cancellation_cleanup"]["outcome"]),
+        (1, &json!("completed")), "{history}");
 
     // Each time of a schedule starts one run, whichever Server sees it first.
     let (status, body) = request(&app, "POST", "/api/schedules", json!({"schedule_id":"often","spec":{"intervals":[{"every":"PT5S"}],"timezone":"UTC"},

@@ -960,7 +960,8 @@ where
         }
         // `ChildRunHistory::latestLinkForSequence`: only the call's latest
         // attempt is retried.
-        let latest = Self::query("SELECT child_workflow_run_id FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow' ORDER BY created_at DESC,id DESC LIMIT 1")
+        let latest = Self::query("SELECT l.child_workflow_run_id FROM workflow_links l JOIN workflow_runs r ON r.id=l.child_workflow_run_id \
+            WHERE l.parent_workflow_run_id=$1 AND l.sequence=$2 AND l.link_type='child_workflow' ORDER BY r.run_number DESC LIMIT 1")
             .bind(&parent_run).bind(sequence).fetch_optional(&mut **tx).await?;
         if latest.map(|row| DB::string(&row, "child_workflow_run_id")).transpose()?.as_deref() != Some(failed_run.as_str()) {
             return Ok(());

@@ -290,7 +290,8 @@ async fn a_place_counts_until_the_next_task() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     cooperative(&app).await;
-    for (workflow, answers, again, expected) in [("woken", false, false, false), ("waits-on", true, true, true), ("now-in-a-shield", true, false, false)] {
+    for (workflow, answers, again, expected) in [("woken", false, false, false), ("waits-on", true, true, true), ("now-in-a-shield", true, false, false),
+        ("two-servers", true, false, false)] {
         let run = start(&app, workflow).await;
         let task = cooperative_poll(&app, "workflow").await;
         let waiting = json!([{"type": "open_condition_wait", "condition_key": "ready"}]);
@@ -307,6 +308,9 @@ async fn a_place_counts_until_the_next_task() {
             }
             let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()), body).await;
             assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        if workflow == "two-servers" {
+            two_clocks::from_two_servers(&database, &task).await;
         }
         cancel(&app, workflow).await;
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;

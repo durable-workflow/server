@@ -74,7 +74,11 @@ jobs:
           - database: sqlite
             part: cancellation
             scale: 100
-            scenarios: scope-policy,cancel-settle,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named,cancel-named-scope,scope-behind-wait
+            scenarios: cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-unconfirmed,cancel-held,cancel-named
+          - database: sqlite
+            part: scope-policy
+            scale: 100
+            scenarios: scope-policy,cancel-settle,cancel-before-scope,cancel-named-scope,scope-behind-wait
           # Each execution creates and migrates its own database: about
           # 0.85 s on PostgreSQL and 10 s on MySQL, against 0.19 s on SQLite.
           - database: postgres
