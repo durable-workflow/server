@@ -15,8 +15,8 @@ Closes the omissions documented in `docs/formal-verification.md` for
   `localActivity`, `query`, and `updateValidation` tasks, including provisional
   delivery offers (`offered → admitted | released | expired`).
 * **Worker sessions:** models single-owner session creation, reuse, heartbeat,
-  per-worker concurrent-session limits, permanent closure (`closed` is never
-  reacquired), lease/TTL expiry, and orphaning on holder deregistration.
+  per-worker concurrent-session limits, closure (a closed session never comes
+  back; its ID is free for a new one, since no workflow is modelled), lease/TTL expiry, and orphaning on holder deregistration.
 * **Replaced registrations:** registering again leaves an admitted activity
   attempt with its lease, and the token that claimed it can still report it.
   Deregistering ends only the attempts the ending registration claimed; one
@@ -307,7 +307,6 @@ def step (s : State) : Op → State × Outcome
     | some worker =>
       let cur := (s.sessions.lookup sid).map (expireSessionAt s.clock)
       match cur with
-      | some .closed => (s, .refused "session_closed")
       | some (.active owner _ ttlExp) =>
         if owner = w then
           let next := SessionStatus.active w (s.clock + leaseSeconds) ttlExp
@@ -319,7 +318,7 @@ def step (s : State) : Op → State × Outcome
         else
           let next := SessionStatus.active w (s.clock + leaseSeconds) (s.clock + ttlSeconds)
           ({ s with sessions := setSession s.sessions sid next }, .sessionReacquired)
-      | none =>
+      | none | some .closed =>
         if worker.maxSessions > 0 && activeSessionCount s.sessions s.clock w ≥ worker.maxSessions then
           (s, .refused "max_concurrent_worker_sessions")
         else

@@ -145,6 +145,39 @@ async fn an_activity_whose_session_was_closed_fails_at_once_and_is_not_tried_aga
     assert_gone(&failure(&app, "worker").await, "closed", "closed");
 }
 
+/// A workflow with a fixed session ID closes its session at its end. The next
+/// one works just as well, and so does one that began before the close, as soon
+/// as no workflow that used the closed session is open.
+#[tokio::test]
+async fn a_closed_session_frees_its_id_when_its_workflows_have_ended() {
+    for reacquire in [true, false] {
+        let database = TestDatabase::new().await;
+        let app = router(database.open().await.unwrap());
+        register(&app, "worker", 10).await;
+        let create = |worker: &'static str| request(&app, "POST", "/api/worker/sessions",
+            json!({"worker_id":worker,"session_id":"fixed","allow_reacquire_after_failure":reacquire}));
+        let session = json!({"session_id":"fixed","allow_reacquire_after_failure":reacquire});
+        use_once(&app, "worker", "first", &session).await;
+        assert_eq!(close(&app, "worker", "fixed", Value::Null).await.0, StatusCode::OK);
+
+        // Its workflow is open: closed for everyone, and for good to the workflow.
+        let (status, refused) = create("worker").await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("session_closed")), "{refused}");
+        step(&app, "worker", &session).await;
+        assert!(poll(&app, "worker", "activity").await.is_null());
+        assert_gone(&failure(&app, "worker").await, "fixed", "closed");
+
+        // A second workflow does all of it again.
+        use_once(&app, "worker", "second", &session).await;
+        assert_eq!(session_state(&app, "fixed").await, (json!("active"), Value::Null, json!("worker")));
+        assert_eq!(close(&app, "worker", "fixed", Value::Null).await.0, StatusCode::OK);
+        end(&app, "worker").await;
+        assert_eq!(session_state(&app, "fixed").await.0, "closed");
+        let (status, anew) = create("worker").await;
+        assert_eq!((status, &anew["outcome"]), (StatusCode::CREATED, &json!("created")), "{anew}");
+    }
+}
+
 /// A stopping worker closes its sessions. To the workflows that used one that
 /// nobody may take over, its holder is gone; the others start anew.
 #[tokio::test]

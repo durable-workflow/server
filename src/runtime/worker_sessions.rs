@@ -53,6 +53,8 @@ const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessio
 const SESSIONS_LISTED: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 ORDER BY updated_at DESC,session_id ASC";
 /// The sessions that a worker holds, and whether their workflows have all ended.
 const HELD_SESSIONS: &str = concat!("SELECT s.session_id,CASE WHEN ", used!(), " AND NOT ", in_use!(), " THEN 1 ELSE 0 END AS left_flag FROM workflow_worker_sessions s WHERE s.namespace=$1 AND s.lease_owner=$2 AND s.status='active' AND (s.lease_expires_at IS NULL OR s.lease_expires_at>$3) AND s.session_id<>$4");
+/// Counts a closed session that no open workflow has used: its ID is free again.
+const CLOSED_AND_LEFT: &str = concat!("SELECT COUNT(*) FROM workflow_worker_sessions s WHERE s.id=$1 AND s.status='closed' AND NOT ", in_use!());
 /// Counts the session if workflows have used it and all of them have ended.
 const SESSION_LEFT: &str = concat!("SELECT COUNT(*) FROM workflow_worker_sessions s WHERE s.id=$1 AND ", used!(), " AND NOT ", in_use!());
 /// The session that a run last used under this ID.
@@ -448,9 +450,10 @@ enum Place {
     Gone(String),
 }
 
-/// `used` is the session that the activity's run last used under this ID.
-fn place(options: &Options, held: Option<&Session>, used: Option<i64>, worker_id: &str) -> Place {
-    if held.is_some_and(|held| held.status == "closed") {
+/// `free` says that the session is closed and its workflows have ended, `used`
+/// is the session that the activity's run last used under this ID.
+fn place(options: &Options, held: Option<&Session>, free: bool, used: Option<i64>, worker_id: &str) -> Place {
+    if !free && held.is_some_and(|held| held.status == "closed") {
         return Place::Gone("closed".into());
     }
     let live = held.filter(|held| held.status == "active");
@@ -466,7 +469,7 @@ fn place(options: &Options, held: Option<&Session>, used: Option<i64>, worker_id
     match (live, held) {
         (Some(live), _) if live.lease_owner.as_deref() == Some(worker_id) => Place::Held,
         (Some(_), _) => Place::Later("session_owned_by_another_worker", "Worker session is currently leased by another worker."),
-        (None, Some(held)) if held.allow_reacquire_after_failure && options.allow_reacquire_after_failure
+        (None, Some(held)) if !free && held.allow_reacquire_after_failure && options.allow_reacquire_after_failure
             && !matches!(held.failure_reason.as_deref(), Some(TTL_EXPIRED | WORKFLOWS_ENDED)) => Place::Orphaned,
         _ if !options.create_if_missing => Place::Later("session_missing", "Worker session does not exist and creation is disabled."),
         _ => Place::New,
@@ -571,7 +574,8 @@ store_methods! {
             None => None,
         };
         let held = self.locked_session(tx, &options.session_id).await?;
-        let (outcome, session) = match (place(options, held.as_ref(), used, worker_id), held) {
+        let free = Self::closed_and_left(tx, held.as_ref()).await?;
+        let (outcome, session) = match (place(options, held.as_ref(), free, used, worker_id), held) {
             (Place::Gone(reason), _) => return Ok(Err(reason)),
             (Place::Later(reason, error), held) => return refused(reason, error, self.held_view(tx, held.as_ref()).await?),
             (Place::Held, Some(mut session)) => {
@@ -818,7 +822,8 @@ store_methods! {
         let options = session.options(Some(activity_queue), activity_connection);
         let used = Self::session_of_run(tx, run_id, &options.session_id).await?;
         let held = self.current_session(tx, &options.session_id).await?.map(|(session, _)| session);
-        Ok(match (place(&options, held.as_ref(), used, &worker_id), held) {
+        let free = Self::closed_and_left(tx, held.as_ref()).await?;
+        Ok(match (place(&options, held.as_ref(), free, used, &worker_id), held) {
             (Place::Gone(_), _) => true,
             (Place::Later(..), _) => false,
             (Place::Held, Some(held)) => self.running_session_activities(tx, &worker_id, &held.session_id, task_id).await? < held.max_concurrent_activities.max(1),
@@ -1062,6 +1067,13 @@ store_methods! {
             session.failure_reason = Some(reason.into());
         }
         Ok(Some((session, change.is_some())))
+    }
+
+    async fn closed_and_left(tx: &mut Transaction<'_, DB>, held: Option<&Session>) -> Result<bool> {
+        Ok(match held.filter(|held| held.status == "closed") {
+            Some(closed) => Self::scalar(CLOSED_AND_LEFT).bind(closed.id).fetch_one(&mut **tx).await? > 0,
+            None => false,
+        })
     }
 
     /// Whether nothing needs the session any more: every workflow that has used

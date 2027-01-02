@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "152"
+  version: "153"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 30
+x-durable-workflow-catalog-version: 31
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -5074,7 +5074,8 @@ components:
             description: >
               Ends an open condition wait whose condition is true. The worker
               evaluates every open condition in each workflow task and sends
-              nothing for the false ones. In a race it names the first true
+              nothing for the false ones. It names a true one before it starts
+              or awaits a local activity. In a race it names the first true
               member. A wait may be opened and ended by one completion. If the
               wait ended after the claim, the answer is 409
               condition_wait_ended and the task is offered again.

@@ -40,7 +40,7 @@
       {"op": "create_session", "worker": 1, "session": 2, "lease_seconds": 60, "ttl_seconds": 300, "expect": "session_reacquired"},
       {"op": "close_session", "worker": 0, "session": 1, "expect": "session_closed"},
       {"op": "close_session", "worker": 0, "session": 1, "expect": "session_already_closed"},
-      {"op": "create_session", "worker": 0, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "refused", "model_reason": "session_closed"},
+      {"op": "create_session", "worker": 0, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "session_created"},
       {"op": "deregister_worker", "worker": 1, "expect": "accepted"},
       {"op": "heartbeat_session", "worker": 1, "session": 2, "lease_seconds": 60, "expect": "refused", "model_reason": "worker_not_registered"}
     ]},

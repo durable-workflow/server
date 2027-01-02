@@ -338,7 +338,7 @@ The generator refuses to print a vector the model disagrees with.
     `cleanupTimedOut` / `closedDirect`), proving abandon authority requires
     delivery (`abandon_requires_delivered_cancel`);
   - provisional delivery offers, worker sessions (single-owner fencing,
-    per-worker limits, permanent closure `closed_session_never_reopens`,
+    per-worker limits, closure `closed_session_never_reopens`,
     deregistration orphaning), extended task kinds (`localActivity`,
     `query`, `updateValidation`), and background `sweep` passes;
   - history-sequence monotonicity (`history_strictly_monotone`),

@@ -232,11 +232,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         name="lease-ext-closed-session-stays-closed",
         rel_path="DurableWorkflow/Lease/Extended.lean",
-        old="      match cur with\n      | some .closed => (s, .refused \"session_closed\")",
-        new="      match cur with\n      | some .closed => ({ s with sessions := setSession s.sessions sid (.active w (s.clock + leaseSeconds) (s.clock + ttlSeconds)) }, .sessionReacquired)",
+        old="      | some .closed => (s, .refused \"session_closed\")\n      | some .expired",
+        new="      | some .closed => ({ s with sessions := setSession s.sessions sid (.active w (s.clock + leaseSeconds) (s.clock + leaseSeconds)) }, .accepted)\n      | some .expired",
         vector_suite="lease-extended",
         vector_file="vectors/lease-extended-v1.json",
-        description="allow reacquiring a permanently closed worker session",
+        description="let a heartbeat reopen a closed worker session",
     ),
 )
 
