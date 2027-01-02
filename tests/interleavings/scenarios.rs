@@ -101,6 +101,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "scope-cancel-child",
+            summary: "a run is cancelled while a scope waits for its child, which stops in time, later or not at all",
+            workflow_type: "explore.scope-child",
+            activity_types: &["cleanup"],
+            declarations: vec![("s".into(), json!({"signals": []}))],
+            events: vec![Event::Start, Event::Cancel],
+            script: scope_cancel_child,
+            activity: |_| ActivityRules::default(),
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "register[s],start,poll-workflow,turn-step,turn-step,cancel,poll-workflow,turn-step,turn-step,turn-step",
+            states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "terminate",
             summary: "terminate while an activity, a timer or a leased task is outstanding",
             workflow_type: "explore.closing",
@@ -782,6 +798,19 @@ fn group_update(turn: &Turn) -> Step {
 /// prepares and delivers it at the activity, and once it is delivered a
 /// cleanup activity runs and the run completes.
 fn scope_cancel(turn: &Turn) -> Step {
+    let long = schedule("long", json!({"cancellation_policy": "wait_cancellation_completed", "heartbeat_timeout": 300, "start_to_close_timeout": 900}));
+    stopped_member(turn, "activity", long)
+}
+
+/// The same with a child, and the run is cancelled instead. The child may need
+/// its whole cleanup time, and the scope waits for a third of it. So nothing
+/// but the end of that wait may wake the run (Server #2432).
+fn scope_cancel_child(turn: &Turn) -> Step {
+    stopped_member(turn, "child", json!({"type": "start_child_workflow", "workflow_type": model::CHILD_TYPE, "queue": model::CHILD_QUEUE,
+        "arguments": envelope(Payload::Array(vec![])), "cancellation_policy": "wait_cancellation_completed"}))
+}
+
+fn stopped_member(turn: &Turn, kind: &str, mut member: Value) -> Step {
     let opened = turn.of("CancellationScopeOpened").next().and_then(|event| event["payload"]["scope_id"].as_str().map(str::to_owned));
     let scope = opened.or_else(|| turn.calls.iter().find_map(|call| call["scope_id"].as_str().map(str::to_owned)));
     let Some(scope) = scope else {
@@ -790,16 +819,11 @@ fn scope_cancel(turn: &Turn) -> Step {
             json!({"sequence": turn.next_sequence(), "parent_scope_id": "root", "shield_parent": false}),
         );
     };
-    let long = turn.of("ActivityScheduled").find(|event| event["payload"]["activity_type"] == "long");
+    let long = turn.history.iter().find(|event| event["event_type"] == "ChildWorkflowScheduled" || event["payload"]["activity_type"] == "long");
     let Some(long) = long else {
-        return Step::Complete(vec![
-            schedule(
-                "long",
-                json!({"cancellation_scope_id": scope, "cancellation_policy": "wait_cancellation_completed",
-                    "heartbeat_timeout": 300, "start_to_close_timeout": 900}),
-            ),
-            json!({"type": "open_signal_wait", "signal_name": "stop"}),
-        ]);
+        member["cancellation_scope_id"] = json!(scope);
+        let signal = (kind == "activity").then(|| json!({"type": "open_signal_wait", "signal_name": "stop"}));
+        return Step::Complete([Some(member), signal].into_iter().flatten().collect());
     };
     let long_sequence = long["payload"]["sequence"].clone();
     if outcome(turn, "cleanup").is_some() {
@@ -809,7 +833,8 @@ fn scope_cancel(turn: &Turn) -> Step {
     if cleanup {
         return Step::Complete(vec![]);
     }
-    if turn.delivered("stop").is_empty() {
+    let over = turn.history.iter().any(|event| model::CHILD_ENDED.contains(&event["event_type"].as_str().unwrap_or_default()));
+    if kind == "activity" && turn.delivered("stop").is_empty() {
         return Step::Complete(vec![]);
     }
     let request = turn
@@ -818,16 +843,22 @@ fn scope_cancel(turn: &Turn) -> Step {
         .find(|event| matches!(event["event_type"].as_str(), Some("ScopeCancellationRequested" | "CancellationScopeRequested")))
         .and_then(|event| event["payload"]["request_id"].as_str().map(str::to_owned));
     let Some(request) = request else {
+        if kind == "child" {
+            return Step::Complete(if over { vec![complete_workflow("the child was faster")] } else { vec![] });
+        }
         return Step::Complete(vec![json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "stop signal"})]);
     };
     let delivered = turn.has("CancellationScopeDelivered") || turn.calls.iter().any(|call| call["delivered"] == true);
-    // The activity finished before the request reached it: there is
+    // The step finished before the request reached it: there is
     // nothing to deliver at, and the scope's work is done.
-    let finished = outcome(turn, "long").is_some() || turn.calls.iter().any(|call| call["reason"] == "cancellation_delivery_not_eligible");
+    let finished = outcome(turn, "long").is_some()
+        || over
+        || turn.calls.iter().any(|call| call["reason"] == "cancellation_delivery_not_eligible");
     if delivered || finished {
         return Step::Complete(vec![schedule("cleanup", json!({"start_to_close_timeout": 300}))]);
     }
-    let at = json!({"scope_id": scope, "request_id": request, "sequence": long_sequence, "call_kind": "activity"});
+    let at = json!({"scope_id": scope, "request_id": request, "sequence": long_sequence, "call_kind": kind,
+        "accepts_cleanup_ends_at": true});
     match turn.calls.len() {
         0 => Step::Call("cancellation-scopes/prepare", at),
         1 => Step::Call("cancellation-scopes/deliver", at),

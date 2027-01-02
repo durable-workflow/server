@@ -671,7 +671,7 @@ impl World {
         let scheduled =
             self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now())
                 .filter(|at| Some(*at) != self.cleanup_ends());
-        [self.next_timer(), scheduled, self.paused(), self.stop_wait_ends()].into_iter().flatten().min()
+        [self.next_timer(), scheduled, self.paused(), self.stop_wait_ends(), self.child_wait().filter(|at| *at > self.server.now())].into_iter().flatten().min()
     }
 
     /// When the Server ends its wait for a cancelled step, as the run's
@@ -681,6 +681,16 @@ impl World {
         let (_, until) = execution["liveness_reason"].as_str().filter(|_| execution["liveness_state"] == "waiting_for_cancellation")?
             .rsplit_once("at the latest until ")?;
         at(&json!(until.trim_end_matches('.'))).filter(|at| *at > self.server.now())
+    }
+
+    /// The same for a child in a scope of a cancelled run: the description
+    /// names the child then, without a time. It's a third of the cleanup time.
+    fn child_wait(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let last = self.history.iter().rfind(|event| event["event_type"].as_str().is_some_and(|kind| kind.starts_with("CancellationScopeDeliver")))?;
+        let waits = last["event_type"] == "CancellationScopeDeliveryPrepared" && self.open_child().is_some();
+        let request = self.history.iter().find(|event| event["event_type"] == "CooperativeCancellationRequested")?;
+        let (from, ends) = (at(&last["timestamp"])?, at(&request["payload"]["cancellation"]["cleanup_deadline_at"])?);
+        waits.then(|| from + (ends - from) / 3)
     }
 
     /// When the Server offers a blocked task of the run again.
@@ -1780,6 +1790,11 @@ impl World {
     /// so a jump that ends within moments of another deadline passes it in one
     /// execution and not in the next. It then goes on until clearly after it.
     async fn move_clock(&mut self, seconds: i64) {
+        self.move_clock_past(seconds * 1000, 2000).await;
+    }
+
+    /// `past`: how far the step goes past each deadline close to its end, in milliseconds.
+    async fn move_clock_past(&mut self, ms: i64, past: i64) {
         // A replayed prefix observes nothing between its steps.
         let _ = self.observe_quietly().await;
         let rows = |list: &str| self.debug[list].as_array().cloned().unwrap_or_default();
@@ -1793,11 +1808,11 @@ impl World {
             .chain(self.next_wake()).collect();
         deadlines.sort();
         let from = self.server.now();
-        let mut to = from + chrono::Duration::seconds(seconds);
+        let mut to = from + chrono::Duration::milliseconds(ms);
         let aimed = to;
         for at in deadlines {
             if (at - to).num_milliseconds().abs() <= CLOSE_MS {
-                to = to.max(at + chrono::Duration::seconds(2));
+                to = to.max(at + chrono::Duration::milliseconds(past));
             }
         }
         // The deadline a step aims at is up to two seconds before its end.
@@ -1810,7 +1825,7 @@ impl World {
         // could fire before an activity limit that ended long before it. The
         // timers wait until a whole tick has run at the new time.
         let seconds = ((to - from).num_milliseconds() + 999) / 1000;
-        let end = from + chrono::Duration::seconds(seconds + 1);
+        let end = from + chrono::Duration::seconds(seconds + 1) + chrono::Duration::milliseconds(harness::clocks_apart_ms());
         let due: Vec<_> = self.pending_timers().filter(|(_, at)| *at <= end)
             .map(|(id, _)| durable_workflow_server::runtime::timer_holds::hold_timer(id)).collect();
         self.server.advance(seconds).await;
@@ -1866,8 +1881,14 @@ impl World {
         // At least 2: a timer that is due already gives less, and a blocked
         // task is offered again after 1 second. With a step of 1 second, the
         // speed of the machine decided whether that had passed.
-        let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(2);
-        self.move_clock(seconds).await;
+        let left = (at - self.server.now()).num_milliseconds();
+        let apart = harness::clocks_apart_ms();
+        if left > apart && apart > 0 {
+            // First to the time at which it's due for the one Server and not for the other.
+            self.move_clock_past(left - apart * 2 / 3, -apart * 2 / 3).await;
+        } else {
+            self.move_clock((left / 1000 + 2).max(2)).await;
+        }
         Ok(())
     }
 
@@ -2351,7 +2372,8 @@ impl World {
                 continue;
             }
             self.trace.pop();
-            if self.open_child().is_some() {
+            // A cancelled scope goes on without its child once the wait is over.
+            if self.open_child().is_some() && self.child_wait().is_none() {
                 self.perform(Action::EndChild(ChildEnd::Completed)).await?;
                 self.observe().await?;
                 continue;
