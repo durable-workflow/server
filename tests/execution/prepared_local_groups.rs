@@ -229,12 +229,11 @@ fn retrying(kind: &str, index: i64) -> Value {
     command
 }
 
-/// A lost claim leaves both members running. Recovering the first releases
-/// the claim to its retry task; recovering the second there releases that
-/// one in turn. The final claim then prepares both retries: the second's
-/// own, and the first's although its task has ended.
+/// A lost claim leaves both members running. The next worker recovers them in
+/// one task, each with its own retry, and the last one ends that task. The
+/// task after it prepares both retries.
 #[tokio::test]
-async fn a_sibling_recovery_hands_the_earlier_retry_to_the_final_claim() {
+async fn the_members_of_a_lost_claim_are_recovered_in_one_task() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "lost-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
@@ -257,17 +256,127 @@ async fn a_sibling_recovery_hands_the_earlier_retry_to_the_final_claim() {
 
     let next = claim(&app, "next-worker").await;
     let (status, first) = recover(&app, &next, 1, retrying("record_local_activity", 0)).await;
-    assert_eq!((status, first["event_type"].clone(), first["claim_released"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled"), json!(true)), "{first}");
-    let hop = claim(&app, "next-worker").await;
-    assert_eq!(json!([hop["task_id"].clone()]), first["created_task_ids"], "{hop}");
-    let (status, second) = recover(&app, &hop, 2, retrying("record_local_activity", 1)).await;
+    assert_eq!((status, first["event_type"].clone(), first["claim_released"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled"), json!(false)), "{first}");
+    assert_eq!(first["created_task_ids"].as_array().unwrap().len(), 1, "{first}");
+    let (status, second) = recover(&app, &next, 2, retrying("record_local_activity", 1)).await;
     assert_eq!((status, second["event_type"].clone(), second["claim_released"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled"), json!(true)), "{second}");
     let last = claim(&app, "next-worker").await;
-    assert_eq!(json!([last["task_id"].clone()]), second["created_task_ids"], "{last}");
+    assert!([&first, &second].iter().any(|ended| ended["created_task_ids"] == json!([last["task_id"]])), "{last}");
 
     for index in 0..2 {
         let (status, retried) = prepare(&app, &last, index + 1, &format!("second-{index}"), retrying("record_local_activity", index)).await;
         assert_eq!((status, retried["attempt_number"].clone()), (StatusCode::OK, json!(2)), "member {index}: {retried}");
+    }
+}
+
+/// One member gets a retry while the other one still runs. The task goes on
+/// until the other one has ended too, so its end is recorded as it was, also
+/// with its only attempt, and it never runs again. That holds for a time limit,
+/// too, whether the worker's late report ends the attempt or the Server itself.
+#[tokio::test]
+async fn a_retry_leaves_the_task_to_the_member_that_still_runs() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    for (case, retried, attempts, pause, limit) in [
+        ("the first fails", 0, 3, 3, ""), ("the second fails", 1, 3, 3, ""), ("one attempt", 0, 1, 3, ""),
+        ("the retry is due", 0, 1, 0, ""), ("a late report", 0, 1, 3, "report"), ("a time limit", 0, 1, 3, "Server"),
+    ] {
+        let other = 1 - retried;
+        let run = start(&app, &case.replace(' ', "-")).await;
+        let shape = |kind: &str, index: i64| {
+            let mut command = member(kind, 1, 2, index);
+            command["retry_policy"] = json!({"max_attempts":if index == retried { 2 } else { attempts },"backoff_seconds":[pause]});
+            command
+        };
+        let task = claim(&app, "group-worker").await;
+        let (status, body) = checkpoint_group(&app, &task, "group-1", 1, json!([shape("prepare_local_activity", 0), shape("prepare_local_activity", 1)])).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let mut running = Vec::new();
+        for index in 0..2 {
+            let (status, prepared) = prepare(&app, &task, index + 1, &format!("first-{index}"), shape("record_local_activity", index)).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {prepared}");
+            running.push(prepared["activity_attempt_id"].clone());
+        }
+        if !limit.is_empty() {
+            database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_executions SET close_deadline_at='2000-01-01 00:00:00.000000' WHERE current_attempt_id='{}'",
+                running[retried as usize].as_str().unwrap()))).await;
+        }
+        let ends = |index: i64, report: Value| prepared_local_activities::operate(&app, &task, &running[index as usize], "outcome", json!({"report":report}));
+        let failed = json!({"outcome":"failed","message":"boom","exception_type":"Flaky"});
+        let (mut status, mut first) = (StatusCode::CONFLICT, json!({}));
+        if limit == "Server" {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        } else {
+            (status, first) = ends(retried, failed.clone()).await;
+        }
+        // The Server's own pass may come before a late report.
+        let reported = limit.is_empty() || status == StatusCode::OK;
+        if reported {
+            assert_eq!((status, &first["event_type"], &first["claim_released"]), (StatusCode::OK, &json!("ActivityRetryScheduled"), &json!(false)), "{case}: {first}");
+        } else {
+            let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+            first["created_task_ids"] = json!([events(&history, "ActivityRetryScheduled")[0]["payload"]["retry_task_id"]]);
+        }
+        assert_eq!(first["created_task_ids"].as_array().unwrap().len(), 1, "{case}: {first}");
+        assert!(claim(&app, "group-worker").await.is_null(), "{case}: nobody else gets the retry's task meanwhile");
+        if reported {
+            let (_, again) = ends(retried, failed).await;
+            assert_eq!((&again["duplicate"], &again["claim_released"], &again["created_task_ids"]), (&json!(true), &json!(false), &first["created_task_ids"]), "{case}: {again}");
+        }
+
+        let (status, body) = ends(other, json!({"outcome":"completed","result":envelope(Payload::Long(7))})).await;
+        assert_eq!((status, &body["event_type"], &body["claim_released"]), (StatusCode::OK, &json!("ActivityCompleted"), &json!(false)), "{case}: {body}");
+        let task = if pause == 0 {
+            task
+        } else {
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+                json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+                    "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}}), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let mut next = Value::Null;
+            for _ in 0..3 {
+                next = claim(&app, "group-worker").await;
+                if !next.is_null() { break }
+            }
+            assert_eq!(json!([next["task_id"]]), first["created_task_ids"], "{case}");
+            next
+        };
+        let (status, second) = prepare(&app, &task, retried + 1, "second", shape("record_local_activity", retried)).await;
+        assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{case}: {second}");
+        let (status, body) = prepared_local_activities::operate(&app, &task, &second["activity_attempt_id"], "outcome",
+            json!({"report":{"outcome":"completed","result":envelope(Payload::Long(8))}})).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        steps_before_cancellation::completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let of = |kind: &str, index: i64| events(&history, kind).iter().filter(|event| event["payload"]["sequence"] == index + 1).count();
+        assert_eq!((of("ActivityStarted", other), of("ActivityCompleted", other)), (1, 1), "{case}: {history}");
+        assert_eq!((of("ActivityStarted", retried), of("ActivityCompleted", retried)), (2, 1), "{case}: {history}");
+    }
+}
+
+/// Both members get a retry. The last one to end frees the worker.
+#[tokio::test]
+async fn the_last_retry_ends_the_task() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    start(&app, "both-fail").await;
+    let task = claim(&app, "group-worker").await;
+    checkpoint_group(&app, &task, "group-1", 1, json!([retrying("prepare_local_activity", 0), retrying("prepare_local_activity", 1)])).await;
+    let mut running = Vec::new();
+    for index in 0..2 {
+        running.push(prepare(&app, &task, index + 1, &format!("first-{index}"), retrying("record_local_activity", index)).await.1["activity_attempt_id"].clone());
+    }
+    for (attempt, released) in running.iter().zip([false, true]) {
+        let (status, body) = prepared_local_activities::operate(&app, &task, attempt, "outcome",
+            json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+        assert_eq!((status, &body["event_type"], &body["claim_released"]), (StatusCode::OK, &json!("ActivityRetryScheduled"), &json!(released)), "{body}");
+    }
+    let next = claim(&app, "group-worker").await;
+    for index in 0..2 {
+        let (status, second) = prepare(&app, &next, index + 1, &format!("second-{index}"), retrying("record_local_activity", index)).await;
+        assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{second}");
     }
 }
 

@@ -12,7 +12,8 @@
 //! task payload (`_server_prepared_local_activity_claims`). The supervisor
 //! then polls `control`, the callback `heartbeat`s, and `outcome` records the
 //! result: `ActivityCompleted`, a terminal `ActivityFailed`, or
-//! `ActivityRetryScheduled`, which releases the claim to a new workflow task.
+//! `ActivityRetryScheduled`, which has a new workflow task. It ends the one that
+//! hosted the attempt, unless another local attempt of the run is still running.
 //!
 //! A group checkpoint (`…/checkpoint-group`) admits a group's members
 //! together, pending; prepare then starts each admitted member. Contract 2 is
@@ -335,7 +336,7 @@ fn recovery_receipt(event_id: &str, event_type: &str, task_id: &Value, recorded_
         "workflow_task_id": task_id,
         "recorded_at": recorded_at,
         "callback_stop_state": "unknown",
-        "claim_released": event_type == "ActivityRetryScheduled",
+        "claim_released": payload["claim_released"] == true,
         "created_task_ids": payload["retry_task_id"].as_str().map_or(json!([]), |task| json!([task])),
     })
 }
@@ -1533,9 +1534,7 @@ store_methods! {
             ] {
                 payload[field] = value;
             }
-            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
-                .bind(task_id).execute(&mut **tx).await?;
-            Self::release_held_activities(tx, run).await?;
+            payload["claim_released"] = json!(Self::release_for_retry(tx, run, task_id).await?);
             ("ActivityRetryScheduled", payload)
         } else {
             let failure_id = id();
@@ -1724,7 +1723,7 @@ fn outcome_receipt(event_id: &str, event_type: &str, run_id: &str, task_id: &Val
         "activity_attempt_id": payload["activity_attempt_id"],
         "worker_attempt_id": payload["worker_attempt_id"],
         "recorded_at": recorded_at,
-        "claim_released": event_type == "ActivityRetryScheduled",
+        "claim_released": payload["claim_released"] == true,
         "created_task_ids": retry_task.map_or(json!([]), |task| json!([task])),
     });
     if let Some(disposition) = payload.get("retry_disposition") {
@@ -2250,10 +2249,7 @@ store_methods! {
                 ] {
                     payload[field] = value;
                 }
-                // The retry releases the hosting claim.
-                Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
-                    .bind(&task_id).execute(&mut **tx).await?;
-                Self::release_held_activities(tx, &run).await?;
+                payload["claim_released"] = json!(Self::release_for_retry(tx, &run, &task_id).await?);
                 ("ActivityRetryScheduled", payload)
             } else {
                 let failure_id = id();
@@ -2280,6 +2276,22 @@ store_methods! {
         Self::append(tx, &run_id, event_type, payload, Some(&task_id), None).await?;
         tx.summary_changed(&run_id);
         self.recorded_outcome(tx, &run_id, attempt_id).await
+    }
+
+    /// Ends the task that hosted an attempt when its retry is scheduled, so
+    /// that the worker is free during the pause. While another local attempt of
+    /// the run is running, the task goes on: without it, that attempt couldn't
+    /// report how it ended. Returns whether the task ended.
+    async fn release_for_retry(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str) -> Result<bool> {
+        let running = Self::scalar("SELECT COUNT(*) FROM activity_attempts a JOIN workflow_tasks t ON t.id=a.workflow_task_id WHERE a.workflow_run_id=$1 AND a.status='running' AND t.task_type='workflow'")
+            .bind(DB::string(run, "id")?).fetch_one(&mut **tx).await?;
+        if running != 0 {
+            return Ok(false);
+        }
+        Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+            .bind(task_id).execute(&mut **tx).await?;
+        Self::release_held_activities(tx, run).await?;
+        Ok(true)
     }
 
     /// `PortableLocalActivityCleanup::snapshot` for the run's request: the

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "147"
+  version: "148"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1221,7 +1221,7 @@ paths:
       x-durable-workflow-minimum-protocol-version: "1.20"
       x-durable-workflow-worker-capability: prepared_local_activities
       description: >-
-        Commit an original callback outcome under its issued authority. An identical committed receipt remains readable after takeover. A stale worker cannot publish a fresh result.
+        Commit an original callback outcome under its issued authority. An identical committed receipt remains readable after takeover. A stale worker cannot publish a fresh result. An ActivityRetryScheduled with claim_released false means that another local attempt of the run is still running: the workflow task goes on, the worker reports the other attempts as well, and then ends the task as usual. With claim_released true the task is over. Either way created_task_ids names the task of the retry. The same holds for local-activities/recover.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/TaskIdPath"

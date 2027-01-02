@@ -994,6 +994,20 @@ async fn table_counts(database: &TestDatabase) -> Vec<(String, i64)> {
     }).collect()
 }
 
+/// Runs a test's own statement. Beside a running Server, the database may end
+/// it to resolve a deadlock. It has changed nothing then and runs again. Of
+/// several statements the first ones may have stayed, so those don't.
+async fn despite_deadlocks<T, F: Future<Output = Result<T, sqlx::Error>>>(sql: &str, run: impl Fn() -> F) {
+    let single = !sql.trim_end().trim_end_matches(';').contains(';');
+    for left in (0..5).rev() {
+        match run().await {
+            Ok(_) => return,
+            Err(sqlx::Error::Database(error)) if single && left > 0 && matches!(error.code().as_deref(), Some("40001" | "40P01")) => {}
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    }
+}
+
 impl TestDatabase {
     async fn new() -> Self {
         assert!(
@@ -1399,6 +1413,7 @@ impl TestDatabase {
         // A test's direct write lands after the projections of what it did
         // before, as it did when summaries were projected at commit.
         summaries_settled(self).await;
+        let statement = statement.into_sql_str();
         match self {
             Self::Sqlite(dir) => {
                 let pool = sqlx::SqlitePool::connect(&format!(
@@ -1415,7 +1430,7 @@ impl TestDatabase {
                     .connect_with(options.as_ref().clone())
                     .await
                     .unwrap();
-                sqlx::query(statement).execute(&pool).await.unwrap();
+                despite_deadlocks(statement.as_str(), || sqlx::query(statement.clone()).execute(&pool)).await;
                 pool.close().await;
             }
             Self::MySql { options, .. } => {
@@ -1425,7 +1440,7 @@ impl TestDatabase {
                     .unwrap();
                 // MySQL excludes CREATE TRIGGER from binary prepared
                 // statements. Test setup has no bindings and uses text SQL.
-                sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+                despite_deadlocks(statement.as_str(), || sqlx::raw_sql(statement.clone()).execute(&pool)).await;
                 pool.close().await;
             }
         }
