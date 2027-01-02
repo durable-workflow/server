@@ -12,7 +12,7 @@ jobs:
       # The candidate, without this commit.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
-          ref: 2c92fcaa9697c60449fee094b564652266807a46
+          ref: 343d3208a1fe37a78db4db3033ac5f24b1b3acdb
           persist-credentials: false
           fetch-depth: 0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
@@ -28,9 +28,9 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             DW_SERVER_VERSION=3.86.0
-          tags: general-srv374-unread:a
+          tags: general-srv374-unread:b
           labels: |
-            org.opencontainers.image.revision=2c92fcaa9697c60449fee094b564652266807a46
+            org.opencontainers.image.revision=343d3208a1fe37a78db4db3033ac5f24b1b3acdb
             io.durable-workflow.pulls-since-3.86.0=#2428 and #2430
       - name: Name the image
         env:
